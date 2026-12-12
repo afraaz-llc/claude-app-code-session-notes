@@ -51,6 +51,11 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 - On your computer the mod reads and writes files in `~/.claude/session-notes/` and nowhere else. It
   reads the `HOME` variable (`USERPROFILE` on Windows) to find that folder, and it runs no programs or
   commands.
+- The notes files are plain Markdown that nothing runs or loads. The mod never writes a settings,
+  instructions, start-up or build file.
+- Its hooks do three things: when a session starts it registers `/notes` and, if that session has
+  notes, reopens them small; it answers its own `/notes` command and no other; and it draws its own
+  pane.
 - The only web address in the mod is the GitHub link under the notepad, which opens in your browser
   only when you click it.
 
