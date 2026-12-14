@@ -8,7 +8,12 @@ import type { EngineInterface, Register } from 'claude-code'
 //   ~/.claude/session-notes/<date> <folder> <session id>.md
 // The text is never added to the conversation, so Claude doesn't see it
 // unless you ask it to open that file, and nothing here uses the network.
-// A session that already has notes shows them again, small, when it starts.
+//
+// The notepad stays as you leave it. The desktop app stops a session's Claude
+// Code once the session has sat idle in the background, and starts it again
+// when you come back, and that closes every pane. So the mod remembers
+// whether each session's notepad was open, minimized or closed, and puts it
+// back that way whenever the session starts.
 
 const PANE = 'session-notes'
 const TITLE = 'Notes'
@@ -17,13 +22,23 @@ const REPO = 'https://github.com/afraaz-llc/claude-app-code-session-notes'
 
 type Save = { path: string; text: string }
 
+// How a session last left its notepad. It's kept in the mod's own store, a
+// small file in Claude Code's plugins folder that every session shares, as
+// one word under "notepad:<session id>", never with any of the notes.
+type Seat = 'open' | 'minimized' | 'closed'
+const SEAT_KEY = 'notepad:'
+// The store keeps the newest sessions' words, and forgets those past this.
+const SEATS_KEPT = 500
+
 // The file is the record. These only remember, for this load of the module,
 // where each session's file is, the newest text typed into it (so a redraw
-// while a save is under way never shows older text), whether the pane was
-// last drawn in its small form, and whether the app shows the note about the
-// notepad in place of the notes. A reload starts them over from the file.
+// while a save is under way never shows older text), the word last stored for
+// each session's notepad, whether the pane was last drawn in its small form,
+// and whether the app shows the note about the notepad in place of the notes.
+// A reload starts them over from the file and the store.
 const paths = new Map<string, string>()
 const drafts = new Map<string, string>()
+const seats = new Map<string, Seat>()
 let queued: Save | undefined
 let isSaving = false
 let isWidget = false
@@ -112,6 +127,61 @@ async function save($: EngineInterface, path: string, text: string): Promise<voi
   }
 }
 
+function isSeat(value: unknown): value is Seat {
+  return value === 'open' || value === 'minimized' || value === 'closed'
+}
+
+// How this session left its notepad, if the mod has a word on it.
+async function seatOf($: EngineInterface): Promise<Seat | undefined> {
+  const value: unknown = await $.store.get(`${SEAT_KEY}${await $.session.id()}`)
+
+  return isSeat(value) ? value : undefined
+}
+
+// Stores how this session leaves its notepad, when that changes. Each word
+// moves to the end of the store, so the sessions forgotten first are the ones
+// left alone longest.
+async function keepSeat($: EngineInterface, seat: Seat): Promise<void> {
+  const id = await $.session.id()
+  if (seats.get(id) === seat) {
+    return
+  }
+  seats.set(id, seat)
+  const key = `${SEAT_KEY}${id}`
+  try {
+    // Gone or not, the word is set next, at the end.
+    await $.store.delete(key).catch(() => undefined)
+    await $.store.set(key, seat)
+  } catch {
+    // Not stored, so the next change tries again.
+    seats.delete(id)
+  }
+}
+
+// Keeps the store small: the newest SEATS_KEPT sessions' words, no more.
+async function forgetOldSeats($: EngineInterface): Promise<void> {
+  const keys = (await $.store.keys()).filter(key => key.startsWith(SEAT_KEY))
+  for (const key of keys.slice(0, -SEATS_KEPT)) {
+    await $.store.delete(key)
+  }
+}
+
+// Puts the notepad back as this session left it. A session the mod has no
+// word on, as one from before it kept them, gets its notes back small if it
+// has any.
+async function reopen($: EngineInterface): Promise<void> {
+  // A reload of the mod leaves its pane up, as it was.
+  if ((await $.ui.panes()).some(pane => pane.id === PANE)) {
+    return
+  }
+  const seat = await seatOf($).catch(() => undefined)
+  if (seat === 'open') {
+    void $.ui.open({ id: PANE, title: TITLE })
+  } else if (seat === 'minimized' || (seat === undefined && (await hasNotes($)))) {
+    void $.ui.open({ id: PANE, title: TITLE, placement: 'widget' })
+  }
+}
+
 // How long /notes waits each time before asking for the keyboard again.
 const ASK_AGAIN_MS = [100, 250, 500]
 
@@ -154,9 +224,8 @@ export const register: Register = on => {
       description: 'Open a private notepad for this session, saved only on this computer',
       immediate: true,
     })
-    if (await hasNotes($)) {
-      void $.ui.open({ id: PANE, title: TITLE, placement: 'widget' })
-    }
+    await reopen($).catch(() => undefined)
+    void forgetOldSeats($).catch(() => undefined)
 
     return next(e)
   })
@@ -177,6 +246,7 @@ export const register: Register = on => {
     if (!opened.isPlaced) {
       return { text: `The notepad can't be shown here: ${opened.reason}` }
     }
+    void keepSeat($, 'open').catch(() => undefined)
     // Not awaited: the prompt box lets go of the keyboard only once this
     // command has finished.
     void focusNotes($).catch(() => undefined)
@@ -184,9 +254,27 @@ export const register: Register = on => {
     return {}
   })
 
+  // Closing the notepad by hand keeps it closed when the session starts
+  // again. The mod's own close, on the way to full size, doesn't count, and
+  // a session's Claude Code stopping closes it without a word to the mod.
+  on('ui.close', { id: PANE }, async ($, e, next) => {
+    const closed = await next(e)
+    if (e.origin.kind === 'person') {
+      await keepSeat($, 'closed').catch(() => undefined)
+    }
+
+    return closed
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Input, Link, Text } = $.ui.resolve(e)
     isWidget = e.props.placement === 'widget'
+
+    // The person can minimize the pane in the app, or bring it back from its
+    // small form, and the drawing is where the mod hears of that.
+    if (e.surface === 'desktop') {
+      void keepSeat($, isWidget ? 'minimized' : 'open').catch(() => undefined)
+    }
 
     // Only the app, a terminal or VS Code on this computer get the text. A
     // phone, or any other surface, reaches the session over the internet.
@@ -268,7 +356,8 @@ export const register: Register = on => {
             <Text bold>Session Notes</Text>
             <Text>
               A private notepad for this session. Each session has its own, and
-              its notes come back when the session opens again.
+              it stays the way you leave it, open, minimized or closed, when
+              you come back to the session.
             </Text>
             <Text>
               Shift+Enter creates a new line. Enter on its own only saves: the

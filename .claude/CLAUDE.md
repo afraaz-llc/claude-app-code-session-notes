@@ -25,6 +25,15 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 - Edit the files here, in place. On the dev machine this folder is installed as a local directory
   marketplace, so `/reload-plugins` loads an edit. Don't also copy the mod into the skill's
   per-session mods folder: it would load twice.
+- `~/.claude/plugins/installed_plugins.json` still points at a 0.1.0 copy in the plugin cache from
+  the first install, and the app's log says an update is available. Ignore both: `claude plugin
+  list` shows the engine reads this folder.
+- The desktop app stops a session's Claude Code once the session has sat hidden and idle for 15
+  minutes (`Idle timeout reached, disconnecting` in `~/Library/Logs/Claude/main.log`) and starts it
+  again when the session is used. That closes every pane and runs `session.start` again, so the mod
+  keeps how each session left its notepad in `$.store` (`notepad:<session id>`: open, minimized or
+  closed) and reopens it from there. The kit can't play a person closing a pane (its engine has no
+  close call); check that in the app.
 - Check every change with a Claude Code new enough to read mods: `claude plugin validate .` and
   `claude plugin test .`. If the `claude` on your PATH is older (validate says `hooks: expected
   record`), use the Claude desktop app's bundled engine, the newest

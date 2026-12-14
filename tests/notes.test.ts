@@ -21,20 +21,39 @@ const PANE = {
   },
 } as const
 
-type Place = { env?: Record<string, string>; cwd?: string }
+type Place = { env?: Record<string, string>; cwd?: string; kept?: Record<string, unknown> }
 
-// The running test's clock, which world() sets up.
+// The running test's clock, the mod's store and each value written to the
+// store in turn, which world() sets up.
 let clock: ReturnType<typeof mock.clock>
+let store: Record<string, unknown>
+let stored: unknown[]
 
 // Stands for the engine beneath the plugin: this session's id and folder, a
-// clock at noon on 2026-11-15, and a file system in memory.
+// clock at noon on 2026-11-15, a file system in memory, and the mod's store
+// in memory, holding `kept` at the start.
 function world(
   on: On,
   files: Record<string, string> = {},
-  { env = { HOME }, cwd = `${HOME}/Developer` }: Place = {},
+  { env = { HOME }, cwd = `${HOME}/Developer`, kept = {} }: Place = {},
 ): Record<string, string> {
   mock.env(on, env)
   clock = mock.clock(on, { now: new Date(2026, 10, 15, 12).getTime() })
+  store = { ...kept }
+  stored = []
+  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.set', (_, e) => {
+    store[e.key] = e.value
+    stored.push(e.value)
+
+    return { value: undefined }
+  })
+  on('store.delete', (_, e) => {
+    delete store[e.key]
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: Object.keys(store) }))
   on('session.id', () => ({ value: ID }))
   on('session.cwd', () => ({ value: cwd }))
   on('fs.list', (_, e) => ({
@@ -249,6 +268,13 @@ function starts(on: On, panes: (typeof OPEN_PANE)[] = []): unknown[] {
 
 const START = { cwd: `${HOME}/Developer`, surface: 'desktop', isInteractive: true } as const
 
+const NOTES = {
+  command: 'notes',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: true, columns: 160 },
+} as const
+
 test('a session without notes opens nothing by itself', async ($, on) => {
   world(on, { [`${FOLDER}/2026-11-01 Developer another-session.md`]: 'not mine' })
   const opened = starts(on)
@@ -257,7 +283,7 @@ test('a session without notes opens nothing by itself', async ($, on) => {
   expect(opened).toEqual([])
 })
 
-test('a session with notes reopens them small when it starts', async ($, on) => {
+test('a session the mod has no word on reopens its notes small', async ($, on) => {
   world(on, { [OLD_FILE]: 'something' })
   const opened = starts(on)
 
@@ -265,6 +291,101 @@ test('a session with notes reopens them small when it starts', async ($, on) => 
   expect(opened).toEqual([
     expect.objectContaining({ id: 'session-notes', placement: 'widget' }),
   ])
+})
+
+// The app stops a session's Claude Code once it has sat idle in the
+// background, which closes the pane, and starts it again when it's used.
+test('a notepad left open is open again when the session starts again', async ($, on) => {
+  world(on, {}, { kept: { [`notepad:${ID}`]: 'open' } })
+  const opened = starts(on)
+
+  await $.session.start(START)
+  expect(opened).toEqual([expect.objectContaining({ id: 'session-notes', title: 'Notes' })])
+  // Not small, and without taking the keyboard from the prompt box.
+  expect(opened[0]).not.toHaveProperty('placement')
+  expect(opened[0]).not.toHaveProperty('focus')
+})
+
+test('a minimized notepad is minimized again, notes or none', async ($, on) => {
+  world(on, {}, { kept: { [`notepad:${ID}`]: 'minimized' } })
+  const opened = starts(on)
+
+  await $.session.start(START)
+  expect(opened).toEqual([
+    expect.objectContaining({ id: 'session-notes', placement: 'widget' }),
+  ])
+})
+
+test('a notepad closed by hand stays closed, even with notes', async ($, on) => {
+  world(on, { [OLD_FILE]: 'something' }, { kept: { [`notepad:${ID}`]: 'closed' } })
+  const opened = starts(on)
+
+  await $.session.start(START)
+  expect(opened).toEqual([])
+})
+
+test('a reload of the mod, which leaves the pane up, opens nothing more', async ($, on) => {
+  world(on, { [OLD_FILE]: 'something' }, { kept: { [`notepad:${ID}`]: 'open' } })
+  const opened = starts(on, [OPEN_PANE])
+
+  await $.session.start(START)
+  expect(opened).toEqual([])
+})
+
+// The person closing the pane by hand stores "closed", which the kit can't
+// play: no test stub raises a close with that origin. The app is where that
+// part is checked.
+test('the mod keeps how the notepad is left, open or minimized', async ($, on) => {
+  world(on, {}, { kept: { [`notepad:another-session`]: 'open' } })
+  starts(on, [OPEN_PANE])
+  on('ui.close', () => ({ value: undefined }))
+  const left = () => store[`notepad:${ID}`]
+
+  await $.session.start(START)
+  expect(left()).toBeUndefined()
+  await $.command.run(NOTES)
+  await clock.settle()
+  expect(left()).toBe('open')
+
+  // Drawing it again, or on a phone, stores nothing more.
+  const count = stored.length
+  for (const surface of ['desktop', 'mobile'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    await clock.settle()
+    await pane.unmount()
+  }
+  expect(stored).toHaveLength(count)
+
+  // Minimized in the app.
+  const widget = await $.ui.mount({
+    ...PANE,
+    surface: 'desktop',
+    props: { ...PANE.props, placement: 'widget', anchoredEdges: ['bottom', 'right'] },
+  })
+  await clock.settle()
+  expect(left()).toBe('minimized')
+  await widget.unmount()
+
+  // /notes opens it full size again. The small form it closes on the way
+  // isn't the person closing it.
+  await $.command.run(NOTES)
+  await clock.settle()
+  expect(left()).toBe('open')
+  expect(stored).not.toContain('closed')
+  expect(Object.keys(store)).toEqual([`notepad:another-session`, `notepad:${ID}`])
+})
+
+test('the store forgets all but the newest 500 sessions', async ($, on) => {
+  const older = Array.from({ length: 503 }, (_, n) => [`notepad:session-${n}`, 'open'])
+  world(on, {}, { kept: { setting: 1, ...Object.fromEntries(older) } })
+  starts(on)
+
+  await $.session.start(START)
+  await clock.settle()
+  const words = Object.keys(store).filter(key => key.startsWith('notepad:'))
+  expect(words).toHaveLength(500)
+  expect(words[0]).toBe('notepad:session-3')
+  expect(store.setting).toBe(1)
 })
 
 test('blank notes count as none', async ($, on) => {
@@ -342,13 +463,6 @@ function keyboard(on: On, grantedOn: number): unknown[] {
 
   return asks
 }
-
-const NOTES = {
-  command: 'notes',
-  args: '',
-  origin: { kind: 'composer' },
-  presentation: { isFullscreen: true, columns: 160 },
-} as const
 
 test('/notes asks for the keyboard once when the pane takes it at once', async ($, on) => {
   world(on)
