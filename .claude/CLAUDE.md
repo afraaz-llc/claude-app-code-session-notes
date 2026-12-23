@@ -34,6 +34,22 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   keeps how each session left its notepad in `$.store` (`notepad:<session id>`: open, minimized or
   closed) and reopens it from there. The kit can't play a person closing a pane (its engine has no
   close call); check that in the app.
+- The app's window also forgets a session's panes at a Stop: at the click, and again once a message
+  Claude hadn't answered is back in the prompt box. Claude Code still has them open, and tells the
+  window which panes are open only when something about one changes, so `showAgain` opens the pane
+  with other `rows`. If a later app stops doing this, `showAgain`, `showAgainAfterStop` and the
+  `session.state` hook can go.
+- The window keeps a pane's last drawing and reuses it, without asking the mod, for a pane it puts
+  back with the same focus and size. Typing draws nothing, and the app's Stop button leaves the
+  keyboard in the notepad, so that drawing can lack what was typed since, and the next key would
+  save over it. `drawAfresh` prevents that: call it wherever the app may put the pane back. Never
+  redraw at each key or on a timer: a redraw loses keys still on their way to the mod and clears
+  the box's undo history.
+- Desktop app 19.56994 ignores `placement: 'widget'`, so a minimized notepad comes back full size.
+- No test can play the app's window. The three points above were read from the app's own code and
+  replayed against the real engine (`claude -p --input-format stream-json` with a script answering
+  as the window does), so after any change here, click Stop in the app with the cursor in the
+  notepad and check that it comes back holding what you just typed.
 - Check every change with a Claude Code new enough to read mods: `claude plugin validate .` and
   `claude plugin test .`. If the `claude` on your PATH is older (validate says `hooks: expected
   record`), use the Claude desktop app's bundled engine, the newest

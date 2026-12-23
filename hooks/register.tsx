@@ -13,7 +13,8 @@ import type { EngineInterface, Register } from 'claude-code'
 // Code once the session has sat idle in the background, and starts it again
 // when you come back, and that closes every pane. So the mod remembers
 // whether each session's notepad was open, minimized or closed, and puts it
-// back that way whenever the session starts.
+// back that way whenever the session starts. The app also takes every pane
+// down when you click Stop, so the mod has it put the notepad back up.
 
 const PANE = 'session-notes'
 const TITLE = 'Notes'
@@ -32,17 +33,24 @@ const SEATS_KEPT = 500
 
 // The file is the record. These only remember, for this load of the module,
 // where each session's file is, the newest text typed into it (so a redraw
-// while a save is under way never shows older text), the word last stored for
-// each session's notepad, whether the pane was last drawn in its small form,
-// and whether the app shows the note about the notepad in place of the notes.
-// A reload starts them over from the file and the store.
+// while a save is under way never shows older text), the text last drawn in
+// the app's box, the word last stored for each session's notepad, whether the
+// pane was last drawn in its small form, and whether the app shows the note
+// about the notepad in place of the notes. A reload starts them over from the
+// file and the store.
 const paths = new Map<string, string>()
 const drafts = new Map<string, string>()
+const drawn = new Map<string, string>()
 const seats = new Map<string, Seat>()
 let queued: Save | undefined
 let isSaving = false
 let isWidget = false
 let isInfoShown = false
+
+// How often the mod has had the app show the notepad again, and how many
+// Stops it has heard.
+let timesShown = 0
+let stops = 0
 
 // Beside Claude's own files in the home folder: HOME on macOS and Linux,
 // USERPROFILE on Windows, whose file calls take forward slashes too.
@@ -182,6 +190,59 @@ async function reopen($: EngineInterface): Promise<void> {
   }
 }
 
+// Has the app show the notepad again, if it's still open. The app's window
+// forgets a session's panes when you click Stop, or take back a message
+// Claude hasn't started on, though Claude Code still has them open. It hears
+// which panes are open again only when something about one changes, so this
+// changes something nobody sees: the rows the notepad asks for, which only a
+// terminal goes by. In the app a pane is as tall as the space it's in.
+async function showAgain($: EngineInterface): Promise<void> {
+  const surfaces = await $.session.surfaces()
+  const isOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
+  if (!isOpen || !surfaces.includes('desktop')) {
+    return
+  }
+  timesShown += 1
+  await $.ui.open({
+    id: PANE,
+    title: TITLE,
+    rows: 30 + (timesShown % 10),
+    placement: isWidget ? 'widget' : undefined,
+  })
+}
+
+// Has the app draw the box again if the notes have changed since it last did.
+// Typing doesn't draw it again, and the app keeps the last drawing: a pane it
+// puts back can hold the notes without what was typed since, and the next key
+// would then save over them.
+async function drawAfresh($: EngineInterface): Promise<void> {
+  const path = await pathOf($)
+  const [typed, shown] = [drafts.get(path), drawn.get(path)]
+  if (typed !== undefined && shown !== undefined && typed !== shown) {
+    await $.ui.invalidate('ui.render')
+  }
+}
+
+// How long the mod waits each time before it has the app show the notepad
+// again after a Stop, five seconds in all. The app can forget the notepad
+// twice: at the click, and again once it has put a message Claude hadn't
+// answered back in the prompt box.
+const SHOW_AGAIN_MS = [0, 100, 100, 100, 200, 250, 250, 500, 500, 1000, 2000]
+
+async function showAgainAfterStop($: EngineInterface): Promise<void> {
+  stops += 1
+  const stop = stops
+  await drawAfresh($).catch(() => undefined)
+  for (const wait of SHOW_AGAIN_MS) {
+    await $.clock.sleep(wait)
+    // A newer Stop, or the same one heard twice, has started its own.
+    if (stop !== stops) {
+      return
+    }
+    await showAgain($)
+  }
+}
+
 // How long /notes waits each time before asking for the keyboard again.
 const ASK_AGAIN_MS = [100, 250, 500]
 
@@ -237,11 +298,13 @@ export const register: Register = on => {
     if (isOpen && isWidget) {
       await $.ui.close({ id: PANE })
     }
-    // /notes always shows the notes, even if the note about them was up.
+    isWidget = false
+    // /notes always shows the newest notes, even if the note about them was up.
     if (isInfoShown) {
       isInfoShown = false
       void $.ui.invalidate('ui.render')
     }
+    void drawAfresh($).catch(() => undefined)
     const opened = await $.ui.open({ id: PANE, title: TITLE, focus: true })
     if (!opened.isPlaced) {
       return { text: `The notepad can't be shown here: ${opened.reason}` }
@@ -264,6 +327,37 @@ export const register: Register = on => {
     }
 
     return closed
+  })
+
+  // Not awaited, so a Stop is never held up.
+  on('session.stop', async ($, e, next) => {
+    void showAgainAfterStop($).catch(() => undefined)
+
+    return next(e)
+  })
+
+  // Nothing tells the mod of a message being taken back, so the app also gets
+  // to show the notepad again whenever Claude starts or finishes.
+  on('session.state', async ($, e, next) => {
+    void showAgain($).catch(() => undefined)
+
+    return next(e)
+  })
+
+  // The app also takes the pane down and puts it back as you leave the session
+  // and return, so the notes are checked then, and whenever the keyboard goes
+  // into the box, before anything is typed.
+  on('session.attach', { surface: ['desktop', 'vscode'] }, async ($, e, next) => {
+    const attached = await next(e)
+    void drawAfresh($).catch(() => undefined)
+
+    return attached
+  })
+
+  on('ui.focus', { requestId: PANE, element: 'notes' }, async ($, e, next) => {
+    void drawAfresh($).catch(() => undefined)
+
+    return next(e)
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -356,8 +450,7 @@ export const register: Register = on => {
             <Text bold>Session Notes</Text>
             <Text>
               A private notepad for this session. Each session has its own, and
-              it stays the way you leave it, open, minimized or closed, when
-              you come back to the session.
+              it stays open until you close it.
             </Text>
             <Text>
               Shift+Enter creates a new line. Enter on its own only saves: the
@@ -381,6 +474,10 @@ export const register: Register = on => {
           {footer}
         </Box>
       )
+    }
+
+    if (!isTerminal) {
+      drawn.set(path, text)
     }
 
     return (

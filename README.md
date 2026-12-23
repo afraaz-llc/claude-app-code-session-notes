@@ -9,7 +9,7 @@ doesn't read it unless you ask it to open the file, and the mod makes no network
 ## Install
 
 You need a recent version of Claude Code. This is a mod (a plugin with a hooks module), an
-early-access Claude Code feature. Tested on macOS with Claude Code 2.1.345.
+early-access Claude Code feature. Tested on macOS with Claude Code 2.1.355.
 
 **Claude desktop app:** click **+** next to the prompt box, then **Plugins**, then **Add marketplace**
 with `afraaz-llc/claude-app-code-session-notes`, then **Add plugin**.
@@ -37,9 +37,10 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   are saved to.
 - Every change is saved the moment you make it, so there's no save button.
 - In a terminal, Ctrl+X then Tab moves between the prompt and the notepad.
-- The notepad stays the way you leave it: open, minimized or closed. The desktop app stops a
-  session's Claude Code once the session has sat idle in the background, which closes everything
-  beside the chat, so when the session starts again the mod puts the notepad back as it was.
+- The notepad stays open until you close it. The desktop app takes down everything beside the chat
+  when you click Stop, and again when a session has sat idle in the background, so the mod puts the
+  notepad back both times. You may see it blink. Depending on the app's version, a notepad you
+  minimized may come back full size.
 - Notes are kept in `~/.claude/session-notes/` (on Windows, `%USERPROFILE%\.claude\session-notes\`),
   one file per session, named `<date> <folder> <session id>.md`. Open them in any text editor.
 
@@ -57,10 +58,16 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   and it runs no programs or commands.
 - The notes files are plain Markdown and the store file is plain JSON, and nothing runs or loads
   either. The mod never writes a settings, instructions, start-up or build file.
-- Its hooks do four things: when a session starts it registers `/notes` and puts the notepad back as
-  that session left it (a session it has no record of reopens its notes small, if it has any); it
-  answers its own `/notes` command and no other; it records that you closed the notepad when you
-  close it; and it draws its own pane, recording there whether the app shows it open or minimized.
+- Its hooks do these things and no others, and none of them reads the conversation:
+  - When a session starts, register `/notes` and put the notepad back as that session left it. A
+    session the mod has no record of reopens its notes small, if it has any.
+  - Answer the mod's own `/notes` command, and no other.
+  - When you close the notepad, record that you did.
+  - When you click Stop, and whenever Claude starts or finishes, have the app show the notepad again
+    if it's still open.
+  - When you click Stop, run `/notes`, come back to the session or click into the notepad, have the
+    app draw your newest text if what it shows is older.
+  - Draw the mod's own pane, and record whether the app shows it open or minimized.
 - The only web address in the mod is the GitHub link under the notepad, which opens in your browser
   only when you click it.
 

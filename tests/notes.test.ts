@@ -375,6 +375,193 @@ test('the mod keeps how the notepad is left, open or minimized', async ($, on) =
   expect(Object.keys(store)).toEqual([`notepad:another-session`, `notepad:${ID}`])
 })
 
+// The engine beneath a Stop, and beneath Claude starting or finishing, in a
+// session drawn on `surface`. That the app's window then shows the notepad
+// again is checked in the app: these check what the mod sends it.
+function runs(on: On, surface: 'desktop' | 'terminal' = 'desktop'): void {
+  on('session.surfaces', () => ({ value: [surface] }))
+  on('session.stop', (_, e) => ({ isTurnRunning: e.isTurnRunning }))
+  on('session.state', (_, e) => ({ status: e.status }))
+}
+
+const STOP = { isTurnRunning: true, source: 'user', via: 'client' } as const
+
+// The app's window forgets its panes at a Stop, up to twice, and draws one
+// again only when something about it changes.
+test('after a Stop the app is told of the open notepad again', async ($, on) => {
+  world(on)
+  runs(on)
+  const opened = starts(on, [OPEN_PANE]) as { rows?: number }[]
+
+  await $.session.start(START)
+  await $.session.stop(STOP)
+  await clock.settle()
+  expect(opened).toHaveLength(1)
+  await clock.advance(1000)
+  expect(opened).toHaveLength(7)
+  await clock.advance(9000)
+  expect(opened).toHaveLength(11)
+
+  // Each time something changes, or the app wouldn't hear of it. The notepad
+  // keeps its size and leaves the keyboard where it is.
+  opened.forEach((pane, n) => {
+    expect(pane).toEqual(expect.objectContaining({ id: 'session-notes', title: 'Notes' }))
+    expect(pane).not.toHaveProperty('focus')
+    expect(pane).not.toHaveProperty('placement')
+    expect(pane.rows).not.toBe(opened[n - 1]?.rows)
+  })
+})
+
+test('a Stop heard twice is answered once', async ($, on) => {
+  world(on)
+  runs(on)
+  const opened = starts(on, [OPEN_PANE])
+
+  await $.session.start(START)
+  await $.session.stop(STOP)
+  await $.session.stop(STOP)
+  await clock.advance(10_000)
+  expect(opened.length).toBeLessThanOrEqual(12)
+})
+
+test('a Stop opens no notepad that is closed', async ($, on) => {
+  world(on, { [OLD_FILE]: 'something' }, { kept: { [`notepad:${ID}`]: 'closed' } })
+  runs(on)
+  const panes: (typeof OPEN_PANE)[] = []
+  const opened = starts(on, panes)
+
+  await $.session.start(START)
+  await $.session.stop(STOP)
+  await clock.advance(10_000)
+  expect(opened).toEqual([])
+
+  // Nor one closed by hand a moment after the Stop.
+  panes.push(OPEN_PANE)
+  await $.session.stop(STOP)
+  await clock.advance(300)
+  const count = opened.length
+  expect(count).toBeGreaterThan(0)
+  panes.pop()
+  await clock.advance(10_000)
+  expect(opened).toHaveLength(count)
+})
+
+test('a Stop asks for a minimized notepad small', async ($, on) => {
+  world(on)
+  runs(on)
+  const opened = starts(on, [OPEN_PANE])
+
+  await $.session.start(START)
+  const widget = await $.ui.mount({
+    ...PANE,
+    surface: 'desktop',
+    props: { ...PANE.props, placement: 'widget', anchoredEdges: [] },
+  })
+  await $.session.stop(STOP)
+  await clock.settle()
+  expect(opened).toEqual([
+    expect.objectContaining({ id: 'session-notes', placement: 'widget' }),
+  ])
+  await widget.unmount()
+})
+
+test('a terminal, which keeps its panes at a Stop, is left alone', async ($, on) => {
+  world(on)
+  runs(on, 'terminal')
+  const opened = starts(on, [OPEN_PANE])
+
+  await $.session.start(START)
+  await $.session.stop(STOP)
+  await $.session.state({ status: 'idle' })
+  await clock.advance(10_000)
+  expect(opened).toEqual([])
+})
+
+test('the app is told once each time Claude starts or finishes', async ($, on) => {
+  world(on)
+  runs(on)
+  const opened = starts(on, [OPEN_PANE])
+
+  await $.session.start(START)
+  for (const status of ['busy', 'idle'] as const) {
+    await $.session.state({ status })
+  }
+  await clock.advance(10_000)
+  expect(opened).toHaveLength(2)
+})
+
+// Typing draws nothing, and the app's window keeps the last drawing: a pane it
+// takes down and puts back can hold the notes without what was typed since.
+// These check when the mod asks for a new drawing; what the window does with
+// it is checked in the app.
+function redraws(on: On): unknown[] {
+  const asked: unknown[] = []
+  on('ui.invalidate', (_, e) => {
+    asked.push(e.event)
+
+    return { value: undefined }
+  })
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
+  on('ui.focus', { plugin: '*' }, () => ({}))
+
+  return asked
+}
+
+const FOCUS = {
+  component: 'Pane',
+  requestId: 'session-notes',
+  plugin: 'session-notes',
+  element: 'notes',
+  origin: { kind: 'person' },
+} as const
+
+test('a box put back without the newest notes is drawn again', async ($, on) => {
+  world(on)
+  runs(on)
+  starts(on, [OPEN_PANE])
+  const asked = redraws(on)
+
+  for (const [moment, happens] of Object.entries({
+    'a Stop': () => $.session.stop(STOP),
+    '/notes': () => $.command.run(NOTES),
+    'a return to the session': () => $.session.attach({ surface: 'desktop', clientId: 'app' }),
+    'the keyboard going into the box': () => $.ui.focus(FOCUS),
+  })) {
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await happens()
+    await clock.settle()
+    expect(asked, `${moment}, with nothing typed`).toEqual([])
+    await pane.input({ key: 'notes', text: `before ${moment}`, kind: 'change' })
+    expect(asked, 'typing').toEqual([])
+    await happens()
+    await clock.settle()
+    expect(asked, moment).toEqual(['ui.render'])
+    asked.length = 0
+    await pane.unmount()
+  }
+})
+
+test('a terminal, a phone joining or a click on the row below draws nothing again', async ($, on) => {
+  world(on)
+  runs(on, 'terminal')
+  starts(on, [OPEN_PANE])
+  const asked = redraws(on)
+
+  const terminal = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await terminal.input({ key: 'notes', text: 'call the bank', kind: 'change' })
+  await $.session.stop(STOP)
+  await $.ui.focus(FOCUS)
+  await clock.settle()
+  await terminal.unmount()
+  const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await desktop.input({ key: 'notes', text: 'buy milk', kind: 'change' })
+  await $.session.attach({ surface: 'mobile', clientId: 'phone' })
+  await $.ui.focus({ ...FOCUS, element: 'info' })
+  await clock.settle()
+  expect(asked).toEqual([])
+  await desktop.unmount()
+})
+
 test('the store forgets all but the newest 500 sessions', async ($, on) => {
   const older = Array.from({ length: 503 }, (_, n) => [`notepad:session-${n}`, 'open'])
   world(on, {}, { kept: { setting: 1, ...Object.fromEntries(older) } })
@@ -415,6 +602,7 @@ test('/notes opens the full pane and adds nothing to the chat', async ($, on) =>
 
 test('/notes brings a widget back full size', async ($, on) => {
   world(on, { [OLD_FILE]: 'something' })
+  runs(on)
   const opened = starts(on, [OPEN_PANE])
   const closed: unknown[] = []
   on('ui.close', (_, e) => {
@@ -438,6 +626,12 @@ test('/notes brings a widget back full size', async ($, on) => {
   })
   expect(closed).toEqual([expect.objectContaining({ id: 'session-notes' })])
   expect(opened.at(-1)).toEqual(expect.objectContaining({ focus: true }))
+  expect(opened.at(-1)).not.toHaveProperty('placement')
+
+  // It stays full size if Claude finishes before the app has drawn it again.
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  expect(opened.at(-1)).toEqual(expect.objectContaining({ rows: expect.any(Number) }))
   expect(opened.at(-1)).not.toHaveProperty('placement')
 })
 
