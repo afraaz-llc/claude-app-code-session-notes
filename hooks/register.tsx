@@ -9,6 +9,10 @@ import type { EngineInterface, Register } from 'claude-code'
 // The text is never added to the conversation, so Claude doesn't see it
 // unless you ask it to open that file, and nothing here uses the network.
 //
+// A session keeps its notes when you rewind it in the desktop app or clear it
+// with /clear, though Claude Code gives it a new id both times: the mod goes by
+// the app's own id for the session, and remembers which file is its.
+//
 // The notepad stays as you leave it. The desktop app stops a session's Claude
 // Code once the session has sat idle in the background, and starts it again
 // when you come back, and that closes every pane. So the mod remembers
@@ -31,14 +35,20 @@ const SEAT_KEY = 'notepad:'
 // The store keeps the newest sessions' words, and forgets those past this.
 const SEATS_KEPT = 500
 
+// The store also says which notes file is a session's: under "file:<session
+// id>", for each of its ids that isn't in the file's name, the id that is.
+// These are never forgotten, or the session would lose sight of its notes.
+const FILE_KEY = 'file:'
+
 // The file is the record. These only remember, for this load of the module,
-// where each session's file is, the newest text typed into it (so a redraw
-// while a save is under way never shows older text), the text last drawn in
-// the app's box, the word last stored for each session's notepad, whether the
-// pane was last drawn in its small form, and whether the app shows the note
-// about the notepad in place of the notes. A reload starts them over from the
-// file and the store.
+// where each session's file is, which of those aren't made yet, the newest text
+// typed into it (so a redraw while a save is under way never shows older text),
+// the text last drawn in the app's box, the word last stored for each session's
+// notepad, whether the pane was last drawn in its small form, and whether the
+// app shows the note about the notepad in place of the notes. A reload starts
+// them over from the file and the store.
 const paths = new Map<string, string>()
+const unmade = new Set<string>()
 const drafts = new Map<string, string>()
 const drawn = new Map<string, string>()
 const seats = new Map<string, Seat>()
@@ -51,6 +61,22 @@ let isInfoShown = false
 // Stops it has heard.
 let timesShown = 0
 let stops = 0
+
+// This session's id in Claude Code, and the id that lasts as long as the
+// session does. In the desktop app those differ: a rewind or a /clear carries
+// the session on under a new Claude Code id, and the app's own id, which it
+// passes to Claude Code in a variable, stays the same. A Claude Code that one of
+// the session's commands starts inherits that variable but is another session,
+// so it goes by its own id, as every session does outside the app.
+async function idsOf($: EngineInterface): Promise<{ id: string; lasting: string }> {
+  const [id, appId, isNested] = await Promise.all([
+    $.session.id(),
+    $.env.get('CLAUDE_CODE_HOST_SESSION_ID'),
+    $.env.get('CLAUDE_CODE_CHILD_SESSION'),
+  ])
+
+  return { id, lasting: appId && !isNested ? appId : id }
+}
 
 // Beside Claude's own files in the home folder: HOME on macOS and Linux,
 // USERPROFILE on Windows, whose file calls take forward slashes too.
@@ -78,22 +104,46 @@ async function labelOf($: EngineInterface): Promise<string> {
   return `${day} ${folder === '' ? 'session' : folder}`
 }
 
-// This session's file: the one already saved under its id, else a new one.
+// This session's file: the one the store says is its, else the one saved under
+// its Claude Code id, else a new one.
 async function pathOf($: EngineInterface): Promise<string> {
-  const id = await $.session.id()
-  const known = paths.get(id)
+  const { id, lasting } = await idsOf($)
+  const known = paths.get(lasting)
   if (known !== undefined) {
     return known
   }
   const folder = await folderOf($)
   const entries = await $.fs.list(folder).catch(() => [])
-  const saved = entries.find(
-    entry => entry.kind === 'file' && entry.name.endsWith(` ${id}.md`),
+  const files = entries.filter(entry => entry.kind === 'file').map(entry => entry.name)
+  const kept = await Promise.all(
+    [lasting, id].map(each => $.store.get(`${FILE_KEY}${each}`).catch(() => undefined)),
   )
-  const path = `${folder}/${saved?.name ?? `${await labelOf($)} ${id}.md`}`
-  paths.set(id, path)
+  const saved = [...kept, id]
+    .filter(end => typeof end === 'string')
+    .map(end => files.find(name => name.endsWith(` ${end}.md`)))
+    .find(name => name !== undefined)
+  const path = `${folder}/${saved ?? `${await labelOf($)} ${id}.md`}`
+  paths.set(lasting, path)
+  if (saved === undefined) {
+    unmade.add(path)
+  } else {
+    void keepFile($, path).catch(() => undefined)
+  }
 
   return path
+}
+
+// Stores which file is this session's, so the session finds it again once
+// Claude Code's id for it has changed.
+async function keepFile($: EngineInterface, path: string): Promise<void> {
+  const { id, lasting } = await idsOf($)
+  const end = path.slice(path.lastIndexOf(' ') + 1, -'.md'.length)
+  for (const each of new Set([lasting, id])) {
+    const key = `${FILE_KEY}${each}`
+    if (each !== end && (await $.store.get(key)) !== end) {
+      await $.store.set(key, end)
+    }
+  }
 }
 
 async function textOf($: EngineInterface, path: string): Promise<string> {
@@ -127,6 +177,9 @@ async function save($: EngineInterface, path: string, text: string): Promise<voi
       const job: Save = queued
       queued = undefined
       await $.fs.write(job.path, job.text)
+      if (unmade.delete(job.path)) {
+        void keepFile($, job.path).catch(() => unmade.add(job.path))
+      }
     }
   } catch {
     $.ui.toast("Your notes couldn't be saved to disk. Keep typing to try again.")
@@ -139,9 +192,12 @@ function isSeat(value: unknown): value is Seat {
   return value === 'open' || value === 'minimized' || value === 'closed'
 }
 
-// How this session left its notepad, if the mod has a word on it.
+// How this session left its notepad, if the mod has a word on it. Up to 0.5.1
+// the mod kept it under Claude Code's id in the app too.
 async function seatOf($: EngineInterface): Promise<Seat | undefined> {
-  const value: unknown = await $.store.get(`${SEAT_KEY}${await $.session.id()}`)
+  const { id, lasting } = await idsOf($)
+  const value: unknown =
+    (await $.store.get(`${SEAT_KEY}${lasting}`)) ?? (await $.store.get(`${SEAT_KEY}${id}`))
 
   return isSeat(value) ? value : undefined
 }
@@ -150,19 +206,19 @@ async function seatOf($: EngineInterface): Promise<Seat | undefined> {
 // moves to the end of the store, so the sessions forgotten first are the ones
 // left alone longest.
 async function keepSeat($: EngineInterface, seat: Seat): Promise<void> {
-  const id = await $.session.id()
-  if (seats.get(id) === seat) {
+  const { lasting } = await idsOf($)
+  if (seats.get(lasting) === seat) {
     return
   }
-  seats.set(id, seat)
-  const key = `${SEAT_KEY}${id}`
+  seats.set(lasting, seat)
+  const key = `${SEAT_KEY}${lasting}`
   try {
     // Gone or not, the word is set next, at the end.
     await $.store.delete(key).catch(() => undefined)
     await $.store.set(key, seat)
   } catch {
     // Not stored, so the next change tries again.
-    seats.delete(id)
+    seats.delete(lasting)
   }
 }
 
@@ -183,6 +239,11 @@ async function reopen($: EngineInterface): Promise<void> {
     return
   }
   const seat = await seatOf($).catch(() => undefined)
+  if (seat !== undefined) {
+    // Kept again, under the lasting id if an earlier version kept it, and as
+    // one of the newest, so that it isn't forgotten next.
+    await keepSeat($, seat).catch(() => undefined)
+  }
   if (seat === 'open') {
     void $.ui.open({ id: PANE, title: TITLE })
   } else if (seat === 'minimized' || (seat === undefined && (await hasNotes($)))) {
@@ -287,6 +348,9 @@ export const register: Register = on => {
     })
     await reopen($).catch(() => undefined)
     void forgetOldSeats($).catch(() => undefined)
+    // Finds the file even if the notepad stays closed, so the store has it
+    // before the session is next rewound.
+    void pathOf($).catch(() => undefined)
 
     return next(e)
   })

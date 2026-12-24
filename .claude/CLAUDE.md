@@ -31,9 +31,15 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 - The desktop app stops a session's Claude Code once the session has sat hidden and idle for 15
   minutes (`Idle timeout reached, disconnecting` in `~/Library/Logs/Claude/main.log`) and starts it
   again when the session is used. That closes every pane and runs `session.start` again, so the mod
-  keeps how each session left its notepad in `$.store` (`notepad:<session id>`: open, minimized or
+  keeps how each session left its notepad in `$.store` (`notepad:<lasting id>`: open, minimized or
   closed) and reopens it from there. The kit can't play a person closing a pane (its engine has no
   close call); check that in the app.
+- The app carries a session on under a new Claude Code id when the person rewinds it (it starts
+  Claude Code again with `--resume`, `--resume-session-at` and `--fork-session`, or afresh for the
+  first message) or runs `/clear`. The app's own id for the session never changes, and it passes that
+  id to Claude Code as `CLAUDE_CODE_HOST_SESSION_ID`. So everything the mod remembers about a session
+  goes by the lasting id (`idsOf`), and `file:<id>` in `$.store` holds the id its notes file is named
+  with. A command's own `claude` inherits the variable, and `CLAUDE_CODE_CHILD_SESSION` tells it apart.
 - The app's window also forgets a session's panes at a Stop: at the click, and again once a message
   Claude hadn't answered is back in the prompt box. Claude Code still has them open, and tells the
   window which panes are open only when something about one changes, so `showAgain` opens the pane
@@ -46,10 +52,11 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   redraw at each key or on a timer: a redraw loses keys still on their way to the mod and clears
   the box's undo history.
 - Desktop app 19.56994 ignores `placement: 'widget'`, so a minimized notepad comes back full size.
-- No test can play the app's window. The three points above were read from the app's own code and
-  replayed against the real engine (`claude -p --input-format stream-json` with a script answering
-  as the window does), so after any change here, click Stop in the app with the cursor in the
-  notepad and check that it comes back holding what you just typed.
+- No test can play the app's window. The points above were read from the app's own code and replayed
+  against the real engine (`claude -p --input-format stream-json` with a script answering as the
+  window does, a stub for the API and a `HOME` of its own), so after any change here, check two
+  things in the app: click Stop with the cursor in the notepad, and rewind a session that has notes.
+  Each time the notepad should come back holding what you last typed.
 - Check every change with a Claude Code new enough to read mods: `claude plugin validate .` and
   `claude plugin test .`. If the `claude` on your PATH is older (validate says `hooks: expected
   record`), use the Claude desktop app's bundled engine, the newest
@@ -73,7 +80,8 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   and any surface that isn't local (desktop, terminal, vscode) gets a placeholder, never the notes.
 - Never open a real notes folder while developing; the tests use the kit's mocks.
 - Changing where notes are saved, or how their files are named, strands everyone's existing notes.
-  Keep the scheme, or ship a migration with the change.
+  Keep the scheme, or ship a migration with the change. Dropping a `file:` key from the store does the
+  same to a rewound session: nothing else leads to its notes.
 - Release by committing to `main` and pushing, with a `version` bump in `plugin.json` for anything
   users should pick up. Once the plugin is listed in Anthropic's directory, the directory follows
   `main` too: it scans each new commit before that version goes live.

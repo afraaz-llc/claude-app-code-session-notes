@@ -7,6 +7,13 @@ const FOLDER = `${HOME}/.claude/session-notes`
 const NEW_FILE = `${FOLDER}/2026-11-15 Developer ${ID}.md`
 const OLD_FILE = `${FOLDER}/2026-11-01 Developer ${ID}.md`
 
+// The desktop app's own id for a session, which it passes to Claude Code, and
+// the Claude Code id that a rewind or a /clear carries the session on under.
+const APP = 'local_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+const IN_APP = { HOME, CLAUDE_CODE_HOST_SESSION_ID: APP }
+const NEXT_ID = '66666666-7777-8888-9999-000000000000'
+const NEXT_FILE = `${FOLDER}/2026-11-15 Developer ${NEXT_ID}.md`
+
 const PANE = {
   plugin: 'session-notes',
   component: 'Pane',
@@ -21,10 +28,17 @@ const PANE = {
   },
 } as const
 
-type Place = { env?: Record<string, string>; cwd?: string; kept?: Record<string, unknown> }
+type Place = {
+  id?: string
+  env?: Record<string, string>
+  cwd?: string
+  kept?: Record<string, unknown>
+  isStoreDamaged?: boolean
+}
 
-// The running test's clock, the mod's store and each value written to the
-// store in turn, which world() sets up.
+// The running test's session id, its clock, the mod's store and each value
+// written to the store in turn, which world() sets up.
+let session: string
 let clock: ReturnType<typeof mock.clock>
 let store: Record<string, unknown>
 let stored: unknown[]
@@ -35,13 +49,20 @@ let stored: unknown[]
 function world(
   on: On,
   files: Record<string, string> = {},
-  { env = { HOME }, cwd = `${HOME}/Developer`, kept = {} }: Place = {},
+  { id = ID, env = { HOME }, cwd = `${HOME}/Developer`, kept = {}, isStoreDamaged }: Place = {},
 ): Record<string, string> {
+  session = id
   mock.env(on, env)
   clock = mock.clock(on, { now: new Date(2026, 10, 15, 12).getTime() })
   store = { ...kept }
   stored = []
-  on('store.get', (_, e) => ({ value: store[e.key] }))
+  on('store.get', (_, e) => {
+    if (isStoreDamaged) {
+      throw new Error('the store file is damaged')
+    }
+
+    return { value: store[e.key] }
+  })
   on('store.set', (_, e) => {
     store[e.key] = e.value
     stored.push(e.value)
@@ -54,7 +75,7 @@ function world(
     return { value: undefined }
   })
   on('store.keys', () => ({ value: Object.keys(store) }))
-  on('session.id', () => ({ value: ID }))
+  on('session.id', () => ({ value: session }))
   on('session.cwd', () => ({ value: cwd }))
   on('fs.list', (_, e) => ({
     value: Object.keys(files)
@@ -562,17 +583,197 @@ test('a terminal, a phone joining or a click on the row below draws nothing agai
   await desktop.unmount()
 })
 
-test('the store forgets all but the newest 500 sessions', async ($, on) => {
+test('the store forgets all but the newest 500 sessions, and no session\'s file', async ($, on) => {
   const older = Array.from({ length: 503 }, (_, n) => [`notepad:session-${n}`, 'open'])
-  world(on, {}, { kept: { setting: 1, ...Object.fromEntries(older) } })
+  const files = Array.from({ length: 503 }, (_, n) => [`file:session-${n}`, `id-${n}`])
+  // This session was left alone longest of all, until now.
+  const own = [`notepad:${ID}`, 'closed']
+  world(on, {}, { kept: { setting: 1, ...Object.fromEntries([own, ...files, ...older]) } })
   starts(on)
 
   await $.session.start(START)
   await clock.settle()
   const words = Object.keys(store).filter(key => key.startsWith('notepad:'))
   expect(words).toHaveLength(500)
-  expect(words[0]).toBe('notepad:session-3')
+  expect(words[0]).toBe('notepad:session-4')
+  expect(words.at(-1)).toBe(`notepad:${ID}`)
   expect(store.setting).toBe(1)
+  expect(Object.keys(store).filter(key => key.startsWith('file:'))).toHaveLength(503)
+})
+
+// The app keeps a session going under a new Claude Code id when the person
+// rewinds it, which starts Claude Code again, or clears it with /clear, which
+// doesn't. These begin where Claude Code starts again: with the files and the
+// store as they were left, under the new id.
+const LEFT = { [`file:${APP}`]: ID, [`notepad:${APP}`]: 'open' }
+
+test('a session rewound in the app comes back with its notes', async ($, on) => {
+  const files = world(
+    on,
+    { [OLD_FILE]: 'call the bank' },
+    { id: NEXT_ID, env: IN_APP, kept: LEFT },
+  )
+  const opened = starts(on)
+
+  await $.session.start(START)
+  expect(opened).toEqual([expect.objectContaining({ id: 'session-notes', title: 'Notes' })])
+  expect(opened[0]).not.toHaveProperty('placement')
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+  await pane.input({ key: 'notes', text: 'call the bank\nbuy milk', kind: 'change' })
+  await pane.unmount()
+  expect(files).toEqual({ [OLD_FILE]: 'call the bank\nbuy milk' })
+
+  // A terminal, which knows only the new id, finds them too.
+  await clock.settle()
+  expect(store[`file:${NEXT_ID}`]).toBe(ID)
+})
+
+// As when it is resumed in a terminal, or brought into the app a second time.
+for (const [where, env] of Object.entries({ 'a terminal': { HOME }, 'the app': IN_APP })) {
+  test(`a session ${where} knows only by its Claude Code id has its notes`, async ($, on) => {
+    world(
+      on,
+      { [OLD_FILE]: 'call the bank' },
+      { id: NEXT_ID, env, kept: { [`file:${NEXT_ID}`]: ID } },
+    )
+
+    const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+    await pane.unmount()
+  })
+}
+
+test('/clear in the app keeps the notes, whether saved before it or not', async ($, on) => {
+  const files = world(on, {}, { env: IN_APP })
+  starts(on)
+
+  await $.session.start(START)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  session = NEXT_ID
+  await pane.input({ key: 'notes', text: 'call the bank', kind: 'change' })
+  await pane.unmount()
+  session = 'yet-another-id'
+  const later = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await later.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+  await later.unmount()
+  expect(files).toEqual({ [NEW_FILE]: 'call the bank' })
+  await clock.settle()
+  expect(store[`file:${APP}`]).toBe(ID)
+})
+
+test('a notepad closed by hand stays closed when the session is rewound', async ($, on) => {
+  world(
+    on,
+    { [OLD_FILE]: 'something' },
+    { id: NEXT_ID, env: IN_APP, kept: { ...LEFT, [`notepad:${APP}`]: 'closed' } },
+  )
+  const opened = starts(on)
+
+  await $.session.start(START)
+  await clock.settle()
+  expect(opened).toEqual([])
+})
+
+// A fork is a session of its own in the app. So is a Claude Code that one of a
+// session's commands starts, though it inherits the app's id for that session.
+for (const [who, env] of Object.entries({
+  'a fork': { ...IN_APP, CLAUDE_CODE_HOST_SESSION_ID: 'local_another-session' },
+  'a Claude Code started by a command': { ...IN_APP, CLAUDE_CODE_CHILD_SESSION: '1' },
+})) {
+  test(`${who} starts without these notes, and leaves them alone`, async ($, on) => {
+    const files = world(on, { [OLD_FILE]: 'call the bank' }, { id: NEXT_ID, env, kept: LEFT })
+
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('')
+    await pane.input({ key: 'notes', text: 'mine', kind: 'change' })
+    await pane.unmount()
+    await clock.settle()
+    expect(files).toEqual({ [OLD_FILE]: 'call the bank', [NEXT_FILE]: 'mine' })
+    expect(store[`file:${APP}`]).toBe(ID)
+  })
+}
+
+test('the file the store names comes before one under the id of now', async ($, on) => {
+  world(
+    on,
+    { [NEXT_FILE]: 'from a terminal', [OLD_FILE]: 'call the bank' },
+    { id: NEXT_ID, env: IN_APP, kept: LEFT },
+  )
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+  await pane.unmount()
+})
+
+// Versions up to 0.5.1 went by the Claude Code id alone. A session's first
+// start since then makes it ready for its next rewind, its notepad open or not.
+test('what an earlier version kept is ready for a rewind once a session starts', async ($, on) => {
+  world(on, { [OLD_FILE]: 'something' }, { env: IN_APP, kept: { [`notepad:${ID}`]: 'closed' } })
+  const opened = starts(on)
+
+  await $.session.start(START)
+  await clock.settle()
+  expect(opened).toEqual([])
+  expect(store).toEqual({
+    [`notepad:${ID}`]: 'closed',
+    [`notepad:${APP}`]: 'closed',
+    [`file:${APP}`]: ID,
+  })
+})
+
+test('the store hears of a file once, when it has been made', async ($, on) => {
+  world(on, {}, { env: IN_APP })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await clock.settle()
+  expect(store).toEqual({ [`notepad:${APP}`]: 'open' })
+  for (const text of ['c', 'ca', 'cal', 'call']) {
+    await pane.input({ key: 'notes', text, kind: 'change' })
+  }
+  await clock.settle()
+  expect(stored).toEqual(['open', ID])
+  await pane.unmount()
+})
+
+test('a file named with the only id its session has is not in the store', async ($, on) => {
+  world(on)
+
+  const terminal = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await terminal.input({ key: 'notes', text: 'call', kind: 'change' })
+  await clock.settle()
+  expect(store).toEqual({})
+  await terminal.unmount()
+})
+
+test('notes whose file is gone start again under the id of now', async ($, on) => {
+  const files = world(on, {}, { id: NEXT_ID, env: IN_APP, kept: LEFT })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.input({ key: 'notes', text: 'new', kind: 'change' })
+  await pane.unmount()
+  await clock.settle()
+  expect(files).toEqual({ [NEXT_FILE]: 'new' })
+  expect(store[`file:${APP}`]).toBe(NEXT_ID)
+})
+
+test('a new session has no notes, whatever else is in the folder', async ($, on) => {
+  world(on, {
+    [`${FOLDER}/2026-11-01 Developer ${NEXT_ID}.md`]: 'of another session',
+    [`${FOLDER}/when is it undefined.md`]: 'of no session',
+  })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('')
+  await pane.unmount()
+})
+
+test('a store that can\'t be read hides no notes', async ($, on) => {
+  world(on, { [OLD_FILE]: 'call the bank' }, { env: IN_APP, isStoreDamaged: true })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+  await pane.unmount()
 })
 
 test('blank notes count as none', async ($, on) => {

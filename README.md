@@ -41,6 +41,8 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   when you click Stop, and again when a session has sat idle in the background, so the mod puts the
   notepad back both times. You may see it blink. Depending on the app's version, a notepad you
   minimized may come back full size.
+- In the desktop app a session keeps its notes when you rewind it to an earlier message or run
+  `/clear`. A fork is a new session, so it starts with an empty notepad.
 - Notes are kept in `~/.claude/session-notes/` (on Windows, `%USERPROFILE%\.claude\session-notes\`),
   one file per session, named `<date> <folder> <session id>.md`. Open them in any text editor.
 
@@ -51,16 +53,21 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 - Where a session is shown somewhere other than your computer, such as the Claude mobile app through
   Remote Control, the notepad shows a placeholder instead of your notes.
 - On your computer the mod reads and writes your notes in `~/.claude/session-notes/`. The only other
-  thing it keeps is one small file of its own in Claude Code's plugin store, `~/.claude/plugins/store/`,
-  which says for each session whether its notepad was left open, minimized or closed, so it can put
-  the notepad back. That file holds none of your notes, and it remembers only the newest 500
-  sessions. The mod reads the `HOME` variable (`USERPROFILE` on Windows) to find the notes folder,
-  and it runs no programs or commands.
+  thing it keeps is one small file of its own in Claude Code's plugin store, `~/.claude/plugins/store/`.
+  That file says two things about a session, and holds none of your notes:
+  - Whether its notepad was left open, minimized or closed, so the mod can put it back. This is kept
+    for the newest 500 sessions.
+  - Which notes file it has, by the id in the file's name, so it keeps its notes when Claude Code
+    gives it a new id, as happens at a rewind or `/clear` in the desktop app.
+- The mod reads these environment variables and no others: `HOME` (`USERPROFILE` on Windows) to find
+  the notes folder, and `CLAUDE_CODE_HOST_SESSION_ID` and `CLAUDE_CODE_CHILD_SESSION`, which tell it
+  which of the desktop app's sessions it's in. It runs no programs or commands.
 - The notes files are plain Markdown and the store file is plain JSON, and nothing runs or loads
   either. The mod never writes a settings, instructions, start-up or build file.
 - Its hooks do these things and no others, and none of them reads the conversation:
-  - When a session starts, register `/notes` and put the notepad back as that session left it. A
-    session the mod has no record of reopens its notes small, if it has any.
+  - When a session starts, register `/notes`, find the session's notes file, and put the notepad back
+    as that session left it. A session the mod has no record of reopens its notes small, if it has
+    any.
   - Answer the mod's own `/notes` command, and no other.
   - When you close the notepad, record that you did.
   - When you click Stop, and whenever Claude starts or finishes, have the app show the notepad again
