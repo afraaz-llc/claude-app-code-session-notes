@@ -9,7 +9,7 @@ doesn't read it unless you ask it to open the file, and the mod makes no network
 ## Install
 
 You need a recent version of Claude Code. This is a mod (a plugin with a hooks module), an
-early-access Claude Code feature. Tested on macOS with Claude Code 2.1.355.
+early-access Claude Code feature. Tested on macOS with Claude Code 2.1.358.
 
 **Claude desktop app:** click **+** next to the prompt box, then **Plugins**, then **Add marketplace**
 with `afraaz-llc/claude-app-code-session-notes`, then **Add plugin**.
@@ -36,6 +36,12 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   repository on GitHub, and an ⓘ that explains how the notepad works and shows the file your notes
   are saved to.
 - Every change is saved the moment you make it, so there's no save button.
+- If the notepad can't hold all of a session's notes, it says so and leaves their file alone. That
+  happens when the file can't be read, isn't plain text or is longer than 100,000 characters, and in
+  VS Code, whose box holds one line, when the notes have more than one.
+- In the desktop app and VS Code the box takes up to 16,384 characters, about 2,700 words. Longer
+  notes, from a terminal or a text editor, still show there, but changes to them are saved only once
+  they're down to that length.
 - In a terminal, Ctrl+X then Tab moves between the prompt and the notepad.
 - The notepad stays open until you close it. The desktop app takes down everything beside the chat
   when you click Stop, and again when a session has sat idle in the background, so the mod puts the

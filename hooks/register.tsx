@@ -19,6 +19,9 @@ import type { EngineInterface, Register } from 'claude-code'
 // whether each session's notepad was open, minimized or closed, and puts it
 // back that way whenever the session starts. The app also takes every pane
 // down when you click Stop, so the mod has it put the notepad back up.
+//
+// Notes the mod can't read, or can't show whole, get a message in place of the
+// box, and their file is left alone.
 
 const PANE = 'session-notes'
 const TITLE = 'Notes'
@@ -26,6 +29,10 @@ const TITLE = 'Notes'
 const REPO = 'https://github.com/afraaz-llc/claude-app-code-session-notes'
 
 type Save = { path: string; text: string }
+
+// The longest notes a box can hold: Claude Code draws a pane's first 100,000
+// characters and leaves out the rest.
+const LONGEST = 100_000
 
 // How a session last left its notepad. It's kept in the mod's own store, a
 // small file in Claude Code's plugins folder that every session shares, as
@@ -56,6 +63,12 @@ let queued: Save | undefined
 let isSaving = false
 let isWidget = false
 let isInfoShown = false
+
+// The box's key, and how many times Enter has emptied the box. A terminal and
+// VS Code empty it, and drawing it again with the same notes doesn't fill it. So
+// after each Enter there it gets a new key: a new box starts with the notes in it.
+let box = 'notes'
+let timesEmptied = 0
 
 // How often the mod has had the app show the notepad again, and how many
 // Stops it has heard.
@@ -113,7 +126,15 @@ async function pathOf($: EngineInterface): Promise<string> {
     return known
   }
   const folder = await folderOf($)
-  const entries = await $.fs.list(folder).catch(() => [])
+  // No folder means no notes yet. One that is there but can't be looked into
+  // may hold this session's, so no second file is started for them.
+  const entries = await $.fs.list(folder).catch(async error => {
+    if (await $.fs.exists(folder)) {
+      throw error
+    }
+
+    return []
+  })
   const files = entries.filter(entry => entry.kind === 'file').map(entry => entry.name)
   const kept = await Promise.all(
     [lasting, id].map(each => $.store.get(`${FILE_KEY}${each}`).catch(() => undefined)),
@@ -146,18 +167,48 @@ async function keepFile($: EngineInterface, path: string): Promise<void> {
   }
 }
 
-async function textOf($: EngineInterface, path: string): Promise<string> {
-  const draft = drafts.get(path)
-  if (draft !== undefined) {
-    return draft
-  }
+// Claude Code draws no pane that has a control character in its text, and a
+// paste can bring one along: some programs use one for a line break, and one
+// for a new page. Those two become new lines, and the others are left out.
+function plain(text: string): string {
+  return text.replace(/[\v\f]/g, '\n').replace(/[\0-\x08\x0e-\x1f\x7f-\x9f]/g, '')
+}
 
-  return $.fs.read(path).catch(() => '')
+// Whether the file holds this text and nothing else. What isn't UTF-8 is read
+// as "�", and would be saved as that.
+async function isAll($: EngineInterface, path: string, text: string): Promise<boolean> {
+  const held = atob((await $.fs.read(path, { as: 'bytes' })).base64)
+  const bytes = new TextEncoder().encode(text)
+
+  return bytes.length === held.length && bytes.every((byte, n) => byte === held.charCodeAt(n))
+}
+
+// The notes in the file: none if there is no file yet, and undefined if it's
+// there but can't be read as text.
+async function notesIn($: EngineInterface, path: string): Promise<string | undefined> {
+  try {
+    const text = await $.fs.read(path)
+
+    return text.includes('\ufffd') && !(await isAll($, path, text)) ? undefined : plain(text)
+  } catch {
+    return (await $.fs.exists(path).catch(() => true)) ? undefined : ''
+  }
+}
+
+// The notes to put in the box, or undefined if it can't hold them whole. What
+// is in the box replaces the file at the next key, so a box that lacks any of
+// the notes would lose them.
+async function textOf($: EngineInterface, path: string): Promise<string | undefined> {
+  const text = drafts.get(path) ?? (await notesIn($, path))
+
+  return text === undefined || text.length > LONGEST ? undefined : text
 }
 
 async function hasNotes($: EngineInterface): Promise<boolean> {
   try {
-    return (await textOf($, await pathOf($))).trim() !== ''
+    const text = await textOf($, await pathOf($))
+
+    return text === undefined || text.trim() !== ''
   } catch {
     return false
   }
@@ -165,7 +216,8 @@ async function hasNotes($: EngineInterface): Promise<boolean> {
 
 // One write at a time, always of the newest text, so the file never ends on
 // an older version than the box shows.
-async function save($: EngineInterface, path: string, text: string): Promise<void> {
+async function save($: EngineInterface, path: string, typed: string): Promise<void> {
+  const text = plain(typed)
   drafts.set(path, text)
   queued = { path, text }
   if (isSaving) {
@@ -179,6 +231,10 @@ async function save($: EngineInterface, path: string, text: string): Promise<voi
       await $.fs.write(job.path, job.text)
       if (unmade.delete(job.path)) {
         void keepFile($, job.path).catch(() => unmade.add(job.path))
+      }
+      // The box can't hold these again, so from here on the file has them.
+      if (job.text.length > LONGEST && drafts.get(job.path) === job.text) {
+        drafts.delete(job.path)
       }
     }
   } catch {
@@ -318,7 +374,7 @@ async function focusNotes($: EngineInterface): Promise<void> {
       return
     }
     if (pane.isFocused) {
-      await $.ui.focus({ requestId: PANE, key: 'notes' })
+      await $.ui.focus({ requestId: PANE, key: box })
       return
     }
     if (wait === undefined) {
@@ -335,7 +391,7 @@ async function showInfo($: EngineInterface, isShown: boolean): Promise<void> {
   isInfoShown = isShown
   await $.ui.invalidate('ui.render')
   if (!isShown) {
-    await $.ui.focus({ requestId: PANE, key: 'notes' })
+    await $.ui.focus({ requestId: PANE, key: box })
   }
 }
 
@@ -418,7 +474,7 @@ export const register: Register = on => {
     return attached
   })
 
-  on('ui.focus', { requestId: PANE, element: 'notes' }, async ($, e, next) => {
+  on('ui.focus', { requestId: PANE, element: /^notes/ }, async ($, e, next) => {
     void drawAfresh($).catch(() => undefined)
 
     return next(e)
@@ -444,18 +500,18 @@ export const register: Register = on => {
       )
     }
 
-    const path = await pathOf($)
-    const text = await textOf($, path)
+    const path = await pathOf($).catch(() => undefined)
+    const text = path === undefined ? undefined : await textOf($, path)
 
     if (isWidget) {
       const first = text
-        .split('\n')
+        ?.split('\n')
         .map(line => line.trim())
         .find(line => line !== '')
 
       return (
         <Text dimColor={first === undefined} wrap="truncate-end">
-          {first ?? 'No notes yet'}
+          {first ?? (text === undefined ? "Notes can't be opened here" : 'No notes yet')}
         </Text>
       )
     }
@@ -507,6 +563,35 @@ export const register: Register = on => {
       justifyContent: 'space-between',
     } as const
 
+    // No box for notes it can't hold whole: what's typed in one would replace
+    // the rest. VS Code's box holds one line, and would join theirs into it.
+    const isCut = e.surface === 'vscode' && /[\r\n]/.test(text?.trimEnd() ?? '')
+    if (path === undefined || text === undefined || isCut) {
+      return (
+        <Box flexDirection="column" {...(isTerminal ? {} : layout)}>
+          <Box flexDirection="column" gap="md">
+            <Text bold>Your notes can't be opened here</Text>
+            <Text>
+              {isCut
+                ? 'In VS Code the notepad holds one line, and these notes have more, so it has left them alone:'
+                : "The notepad can't read everything that's saved here, so it has left it alone:"}
+            </Text>
+            <Text dimColor>{path ?? (await folderOf($))}</Text>
+            <Text>
+              {isCut
+                ? 'Open that file in the editor to read or change them.'
+                : 'It may be longer than 100,000 characters or hold more than plain text, or Claude Code may not be allowed to read it. A text editor may still open it.'}
+            </Text>
+            <Box alignSelf="flex-start">
+              <Button key="again" onPress={() => void showInfo($, false).catch(() => undefined)}>
+                Try again
+              </Button>
+            </Box>
+          </Box>
+        </Box>
+      )
+    }
+
     if (isDesktop && isInfoShown) {
       return (
         <Box flexDirection="column" {...layout}>
@@ -544,19 +629,30 @@ export const register: Register = on => {
       drawn.set(path, text)
     }
 
+    // The notes this box lacks: none, until Enter empties it. What's typed from
+    // then until the new box is up goes after them, not over them. VS Code may
+    // not have emptied it yet, and then what it sends still starts with them.
+    let lacking = ''
+    const whole = (value: string) => (value.startsWith(lacking) ? value : lacking + value)
+
     return (
       <Box flexDirection="column" {...(isTerminal ? {} : layout)}>
         <Input
-          key="notes"
+          key={box}
           rows={rows}
           value={text}
           submitLabel={isTerminal ? 'save' : undefined}
           autoFocus
-          onInput={value => void save($, path, value)}
+          onInput={value => void save($, path, whole(value))}
           onSubmit={value => {
-            // Enter saves too. Drawing again keeps the text in the box on a
-            // surface that would empty a field it submitted.
-            void save($, path, value).then(() => $.ui.invalidate('ui.render'))
+            // Enter only saves, and every change is saved already.
+            const notes = whole(value)
+            if (!isDesktop) {
+              lacking = notes
+              timesEmptied += 1
+              box = `notes-${timesEmptied}`
+            }
+            void save($, path, notes).then(() => $.ui.invalidate('ui.render'))
           }}
         />
         {footer}

@@ -1,5 +1,6 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
+import type { Mounted } from 'claude-code/testing'
 
 const ID = '11111111-2222-3333-4444-555555555555'
 const HOME = '/Users/test'
@@ -36,9 +37,14 @@ type Place = {
   isStoreDamaged?: boolean
 }
 
-// The running test's session id, its clock, the mod's store and each value
-// written to the store in turn, which world() sets up.
+// The running test's session id, its clock, the mod's store, each value
+// written to the store in turn, the files and folders that are there but can't
+// be read, and the bytes, in base64, of the files that aren't UTF-8, which
+// world() sets up. A path is unread because it's locked, or because the mod is
+// refused even a look at whether it's there.
 let session: string
+let unread: Map<string, 'locked' | 'refused'>
+let bytes: Record<string, string>
 let clock: ReturnType<typeof mock.clock>
 let store: Record<string, unknown>
 let stored: unknown[]
@@ -56,6 +62,8 @@ function world(
   clock = mock.clock(on, { now: new Date(2026, 10, 15, 12).getTime() })
   store = { ...kept }
   stored = []
+  unread = new Map()
+  bytes = {}
   on('store.get', (_, e) => {
     if (isStoreDamaged) {
       throw new Error('the store file is damaged')
@@ -77,24 +85,41 @@ function world(
   on('store.keys', () => ({ value: Object.keys(store) }))
   on('session.id', () => ({ value: session }))
   on('session.cwd', () => ({ value: cwd }))
-  on('fs.list', (_, e) => ({
-    value: Object.keys(files)
-      .filter(path => path.startsWith(`${e.path}/`))
-      .map(path => ({
-        name: path.slice(e.path.length + 1),
-        kind: 'file' as const,
-        size: files[path]?.length ?? 0,
-        mtimeMs: 0,
-        isLink: false,
-      })),
-  }))
-  on('fs.read', (_, e) => {
-    const text = files[e.path]
-    if (text === undefined) {
-      throw new Error(`ENOENT: ${e.path}`)
+  const isThere = (path: string) =>
+    Object.keys(files).some(file => file === path || file.startsWith(`${path}/`))
+  const reach = (path: string) => {
+    if (unread.has(path) || !isThere(path)) {
+      throw new Error(`${path} failed: ${unread.has(path) ? 'EACCES' : 'ENOENT'}`)
+    }
+  }
+  on('fs.exists', (_, e) => {
+    if (unread.get(e.path) === 'refused') {
+      throw new Error(`${e.path} refused`)
     }
 
-    return { value: text }
+    return { value: isThere(e.path) }
+  })
+  on('fs.list', (_, e) => {
+    reach(e.path)
+
+    return {
+      value: Object.keys(files)
+        .filter(path => path.startsWith(`${e.path}/`))
+        .map(path => ({
+          name: path.slice(e.path.length + 1),
+          kind: 'file' as const,
+          size: files[path]?.length ?? 0,
+          mtimeMs: 0,
+          isLink: false,
+        })),
+    }
+  })
+  on('fs.read', (_, e) => {
+    reach(e.path)
+    const text = files[e.path] ?? ''
+    const base64 = () => btoa(String.fromCharCode(...new TextEncoder().encode(text)))
+
+    return { value: e.as === 'bytes' ? { base64: bytes[e.path] ?? base64() } : text }
   })
   on('fs.write', (_, e) => {
     files[e.path] = e.text
@@ -562,6 +587,24 @@ test('a box put back without the newest notes is drawn again', async ($, on) => 
   }
 })
 
+test('the box VS Code gets after an Enter is drawn again too', async ($, on) => {
+  world(on)
+  const asked = redraws(on)
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  await pane.input({ key: 'notes', text: 'call the bank' })
+  await pane.redraw()
+  const key = (await pane.find({ type: 'Input' }))?.key ?? ''
+  expect(key).not.toBe('notes')
+  asked.length = 0
+  await pane.input({ key, text: 'call the bank today', kind: 'change' })
+  expect(asked).toEqual([])
+  await $.ui.focus({ ...FOCUS, element: key })
+  await clock.settle()
+  expect(asked).toEqual(['ui.render'])
+  await pane.unmount()
+})
+
 test('a terminal, a phone joining or a click on the row below draws nothing again', async ($, on) => {
   world(on)
   runs(on, 'terminal')
@@ -775,6 +818,246 @@ test('a store that can\'t be read hides no notes', async ($, on) => {
   expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
   await pane.unmount()
 })
+
+// The box replaces the file with what it holds at the next key. So notes that
+// can't be read or shown whole get a message in its place, never a box, and
+// never one that looks empty.
+const NO_BOX = "can't be opened here"
+
+for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
+  for (const why of ['locked', 'refused'] as const) {
+    for (const [what, path] of Object.entries({ file: OLD_FILE, folder: FOLDER })) {
+      test(`a ${why} notes ${what} is left alone until it can be read, ${surface}`, async ($, on) => {
+        const files = world(on, { [OLD_FILE]: 'call the bank' })
+        unread.set(path, why)
+
+        const pane = await $.ui.mount({ ...PANE, surface })
+        expect(await pane.find({ type: 'Input' })).toBeUndefined()
+        const message = JSON.stringify(await pane.drawn())
+        expect(message).toContain(NO_BOX)
+        expect(message).toContain(`"${path}"`)
+        await $.ui.press({ plugin: 'session-notes', key: 'again' })
+        expect(await pane.find({ type: 'Input' })).toBeUndefined()
+
+        unread.clear()
+        await $.ui.press({ plugin: 'session-notes', key: 'again' })
+        expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(
+          'call the bank',
+        )
+        expect(JSON.stringify(await pane.drawn())).not.toContain(NO_BOX)
+        await pane.input({ key: 'notes', text: 'call the bank today', kind: 'change' })
+        await pane.unmount()
+        expect(files).toEqual({ [OLD_FILE]: 'call the bank today' })
+      })
+    }
+  }
+}
+
+test('notes that can\'t be read come back small, and say so', async ($, on) => {
+  world(on, { [OLD_FILE]: 'call the bank' })
+  unread.set(OLD_FILE, 'locked')
+  const opened = starts(on)
+
+  await $.session.start(START)
+  expect(opened).toEqual([
+    expect.objectContaining({ id: 'session-notes', placement: 'widget' }),
+  ])
+  const widget = await $.ui.mount({
+    ...PANE,
+    surface: 'desktop',
+    props: { ...PANE.props, placement: 'widget', anchoredEdges: ['bottom', 'right'] },
+  })
+  expect((await widget.find({ type: 'Text' }))?.text).toContain(NO_BOX)
+  await widget.unmount()
+})
+
+test('notes deleted while the notepad was closed are none', async ($, on) => {
+  const files = world(on, { [OLD_FILE]: 'call the bank' })
+
+  for (const text of ['call the bank', '']) {
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(text)
+    await pane.unmount()
+    delete files[OLD_FILE]
+  }
+})
+
+// Claude Code cuts a pane's text off there.
+const LONGEST = 'x'.repeat(100_000)
+
+test('notes longer than a pane can show are left alone', async ($, on) => {
+  const files = world(on, { [OLD_FILE]: LONGEST })
+
+  const whole = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await whole.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(LONGEST)
+  await whole.unmount()
+
+  files[OLD_FILE] = `${LONGEST}y`
+  const cut = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await cut.find({ type: 'Input' })).toBeUndefined()
+  expect(JSON.stringify(await cut.drawn())).toContain(NO_BOX)
+  await cut.unmount()
+})
+
+// Only a terminal's box takes that much: the app's stops at 16,384 characters.
+test('notes that grow too long in the box are saved whole, then left alone', async ($, on) => {
+  const files = world(on, { [OLD_FILE]: 'call the bank' })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.input({ key: 'notes', text: `${LONGEST}yz`, kind: 'change' })
+  expect(files[OLD_FILE]).toBe(`${LONGEST}yz`)
+  await pane.unmount()
+  const later = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await later.find({ type: 'Input' })).toBeUndefined()
+
+  // Shortened in a text editor, they're back.
+  files[OLD_FILE] = 'call the bank'
+  await $.ui.press({ plugin: 'session-notes', key: 'again' })
+  expect((await later.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank')
+  await later.unmount()
+})
+
+// The engine draws no pane that has any of these in it, so one that got into
+// the notes left the notepad blank from then on.
+test('control characters in a paste or a file never blank the notepad', async ($, on) => {
+  const files = world(on, { [OLD_FILE]: 'one\vtwo\ttabbed\r\n\x1b[1mbold\x7f\x85' })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(
+    'one\ntwo\ttabbed\r\n[1mbold',
+  )
+  await pane.input({ key: 'notes', text: 'a slide\vof two lines\fa page\0', kind: 'change' })
+  await pane.unmount()
+  expect(files[OLD_FILE]).toBe('a slide\nof two lines\na page')
+  const later = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await later.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(files[OLD_FILE])
+  await later.unmount()
+})
+
+// What isn't UTF-8 is read as U+FFFD, the same as one that is in the notes.
+for (const [what, base64] of Object.entries({
+  'Latin-1': 'Y2Fm6Q==',
+  'half an emoji': 'Y2Fm8J+S',
+  'UTF-8': undefined,
+})) {
+  test(`a file with a "�" that is ${what} is ${base64 ? 'left alone' : 'shown'}`, async ($, on) => {
+    world(on, { [OLD_FILE]: 'caf\ufffd' })
+    if (base64 !== undefined) {
+      bytes[OLD_FILE] = base64
+    }
+
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe(
+      base64 === undefined ? 'caf\ufffd' : undefined,
+    )
+    await pane.unmount()
+  })
+}
+
+// Its box is one line, and shows notes of several joined into one, which the
+// next key would save. A line break at the very end is no loss.
+test('notes of several lines are left alone in VS Code', async ($, on) => {
+  const files = world(on, { [OLD_FILE]: 'call the bank\nbuy milk' })
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  expect(await pane.find({ type: 'Input' })).toBeUndefined()
+  const message = JSON.stringify(await pane.drawn())
+  expect(message).toContain(NO_BOX)
+  expect(message).toContain('holds one line')
+  expect(message).toContain(`"${OLD_FILE}"`)
+
+  files[OLD_FILE] = 'call the bank\n'
+  await $.ui.press({ plugin: 'session-notes', key: 'again' })
+  expect((await pane.find({ type: 'Input', key: 'notes' }))?.props.value).toBe('call the bank\n')
+  await pane.unmount()
+})
+
+// Someone typing in a terminal's or VS Code's box, with ⏎ for Enter. The box
+// sends its text and empties itself at Enter, and a drawing fills it only if
+// its key or its text isn't the last drawing's. Answers with what it holds.
+function typist(pane: Mounted<'terminal' | 'vscode', 'Pane'>): (keys: string) => Promise<string> {
+  let held = ''
+  let last: { key?: string; value?: unknown } = {}
+  const look = async () => {
+    const box = await pane.find({ type: 'Input' })
+    if (box?.key !== last.key || box?.props.value !== last.value) {
+      last = { key: box?.key, value: box?.props.value }
+      held = String(last.value)
+    }
+  }
+
+  return async keys => {
+    await look()
+    for (const key of keys) {
+      const isEnter = key === '⏎'
+      const text = isEnter ? held : held + key
+      held = isEnter ? '' : text
+      await pane.input({ key: last.key ?? '', text, kind: isEnter ? 'submit' : 'change' })
+      await look()
+    }
+
+    return held
+  }
+}
+
+for (const surface of ['terminal', 'vscode'] as const) {
+  test(`Enter empties the box, never the notes, ${surface}`, async ($, on) => {
+    const files = world(on, { [OLD_FILE]: 'call mom' })
+
+    const pane = await $.ui.mount({ ...PANE, surface })
+    const type = typist(pane)
+    for (const [keys, notes] of [
+      ['⏎', 'call mom'],
+      ['!', 'call mom!'],
+      ['⏎', 'call mom!'],
+      ['⏎⏎', 'call mom!'],
+      [' x⏎y⏎⏎z', 'call mom! xyz'],
+    ] as const) {
+      expect(await type(keys), `the box after ${keys}`).toBe(notes)
+      expect(files[OLD_FILE], `the file after ${keys}`).toBe(notes)
+    }
+    await pane.unmount()
+  })
+}
+
+// What reaches the mod between an Enter and the drawing that follows it: a
+// terminal has emptied its box by then, VS Code may not have yet, and the app
+// never does.
+for (const [surface, sent, notes] of [
+  ['terminal', ['⏎', '!', '!⏎', '?'], 'call mom!?'],
+  ['vscode', ['call mom!'], 'call mom!'],
+  ['desktop', ['call m'], 'call m'],
+] as const) {
+  test(`typing right after Enter loses and repeats nothing, ${surface}`, async ($, on) => {
+    const files = world(on, { [OLD_FILE]: 'call mom' })
+    let draw = () => {}
+    const held = new Promise<void>(resolve => {
+      draw = resolve
+    })
+    on('ui.invalidate', async (_, e, next) => {
+      await held
+
+      return next(e)
+    })
+
+    const pane = await $.ui.mount({ ...PANE, surface })
+    const typed = ['call mom⏎', ...sent].map(text =>
+      pane.input({
+        key: 'notes',
+        text: text.replace('⏎', ''),
+        kind: text.endsWith('⏎') ? 'submit' : 'change',
+      }),
+    )
+    draw()
+    await Promise.all(typed)
+    const box = await pane.find({ type: 'Input' })
+    expect(files[OLD_FILE]).toBe(notes)
+    expect(box?.props.value).toBe(notes)
+    // Only the app keeps its box, and with it the cursor and what can be undone.
+    expect(box?.key === 'notes').toBe(surface === 'desktop')
+    await pane.unmount()
+  })
+}
 
 test('blank notes count as none', async ($, on) => {
   world(on, { [OLD_FILE]: '  \n\n ' })

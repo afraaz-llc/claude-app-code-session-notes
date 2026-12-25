@@ -51,12 +51,28 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   save over it. `drawAfresh` prevents that: call it wherever the app may put the pane back. Never
   redraw at each key or on a timer: a redraw loses keys still on their way to the mod and clears
   the box's undo history.
+- Whatever the box holds replaces the file at the next key, so the box must never hold less than the
+  file does. `textOf` answers `undefined` for notes the mod can't give whole, and the pane then shows
+  a message with no box in it. Never let a failed read stand for "no notes".
+- What a pane can hold, measured on 2.1.358: Claude Code draws the first 100,000 characters of its
+  text and drops the rest without a word, and draws nothing at all if the text has a control character
+  in it (tab and line breaks aside), which a paste can bring. From the app and VS Code it refuses an
+  edit longer than 16,384 characters, and their boxes stop there too.
+- A terminal and VS Code empty the box at Enter, and fill it again only if the next drawing has other
+  text or another key. Up to 0.5.2 a second Enter left it empty, and the next key saved over the
+  notes. So after each Enter there the box gets a new key (`box`), and what's typed before the new
+  box is up goes after the notes (`whole`). The app's box keeps its text, so it keeps its key. The
+  kit has no such box; `typist` in the tests stands in for one.
+- VS Code's box holds one line and joins the lines of longer notes, so those get the message there.
+  Once its extension draws `rows`, `isCut` can go. A new box there starts without the cursor: the
+  extension ignores `$.ui.focus` (both read in the extension's 2.1.301).
 - Desktop app 19.56994 ignores `placement: 'widget'`, so a minimized notepad comes back full size.
 - No test can play the app's window. The points above were read from the app's own code and replayed
   against the real engine (`claude -p --input-format stream-json` with a script answering as the
   window does, a stub for the API and a `HOME` of its own), so after any change here, check two
   things in the app: click Stop with the cursor in the notepad, and rewind a session that has notes.
-  Each time the notepad should come back holding what you last typed.
+  Each time the notepad should come back holding what you last typed. In a terminal, press Enter
+  twice in the notepad and type a letter: it should go after the notes.
 - Check every change with a Claude Code new enough to read mods: `claude plugin validate .` and
   `claude plugin test .`. If the `claude` on your PATH is older (validate says `hooks: expected
   record`), use the Claude desktop app's bundled engine, the newest
