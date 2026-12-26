@@ -67,6 +67,15 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   Once its extension draws `rows`, `isCut` can go. A new box there starts without the cursor: the
   extension ignores `$.ui.focus` (both read in the extension's 2.1.301).
 - Desktop app 19.56994 ignores `placement: 'widget'`, so a minimized notepad comes back full size.
+- The lock on the notes (`namesNotes` and the `tool.call` hook) is the mod's own because nothing built
+  in does the job, measured on 2.1.358: Claude Code ignores permission rules that a mod adds in a
+  `settings.read` hook or ships in its own settings, and a deny rule in the person's settings still
+  lets a search of a folder above the notes show them. Keep the hook to the tools that can reach a
+  file: on WebFetch or WebSearch it would stop their move to the background.
+- Where the mod is loaded, the lock holds for you too. A command that names the notes folder or a
+  notes file is refused, those of a test's stand-in home included, and a result with a notes file's
+  name in it is withheld, a failed test's included. What Write and Edit write isn't checked, so put
+  such a command in a script and run that, and have the script print `<id>` for the ids.
 - No test can play the app's window. The points above were read from the app's own code and replayed
   against the real engine (`claude -p --input-format stream-json` with a script answering as the
   window does, a stub for the API and a `HOME` of its own), so after any change here, check two
@@ -92,8 +101,14 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 
 ## Rules
 
-- Privacy is the point. The text never goes into the conversation, the mod makes no network calls,
-  and any surface that isn't local (desktop, terminal, vscode) gets a placeholder, never the notes.
+- Privacy is the point. The notes are for the person alone: the text never goes into the conversation,
+  Claude's tools can't open it, the mod makes no network calls, and any surface that isn't local
+  (desktop, terminal, vscode) gets a placeholder, never the notes. Add nothing that has a session read
+  or write them.
+- The notepad is for things like the person's own to-do list for a session, which would steer Claude if
+  it saw them. It isn't for secrets, so the lock needn't be airtight, and a way past it for someone who
+  tries hard is fine (the owner's call, 2026-12-26). Don't harden it further.
+- Keep it light and simple: a notepad, with nothing to set up. Weigh every addition against that.
 - Never open a real notes folder while developing; the tests use the kit's mocks.
 - Changing where notes are saved, or how their files are named, strands everyone's existing notes.
   Keep the scheme, or ship a migration with the change. Dropping a `file:` key from the store does the

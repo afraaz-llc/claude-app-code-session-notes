@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { EngineInterface, On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Mounted } from 'claude-code/testing'
 
@@ -35,6 +35,7 @@ type Place = {
   cwd?: string
   kept?: Record<string, unknown>
   isStoreDamaged?: boolean
+  isFolderUnknown?: boolean
 }
 
 // The running test's session id, its clock, the mod's store, each value
@@ -55,7 +56,14 @@ let stored: unknown[]
 function world(
   on: On,
   files: Record<string, string> = {},
-  { id = ID, env = { HOME }, cwd = `${HOME}/Developer`, kept = {}, isStoreDamaged }: Place = {},
+  {
+    id = ID,
+    env = { HOME },
+    cwd = `${HOME}/Developer`,
+    kept = {},
+    isStoreDamaged,
+    isFolderUnknown,
+  }: Place = {},
 ): Record<string, string> {
   session = id
   mock.env(on, env)
@@ -84,7 +92,13 @@ function world(
   })
   on('store.keys', () => ({ value: Object.keys(store) }))
   on('session.id', () => ({ value: session }))
-  on('session.cwd', () => ({ value: cwd }))
+  on('session.cwd', () => {
+    if (isFolderUnknown) {
+      throw new Error('the folder is gone')
+    }
+
+    return { value: cwd }
+  })
   const isThere = (path: string) =>
     Object.keys(files).some(file => file === path || file.startsWith(`${path}/`))
   const reach = (path: string) => {
@@ -1179,4 +1193,139 @@ test('/notes stops asking for the keyboard after a moment', async ($, on) => {
   await clock.advance(5000)
   // The ask as the pane opens, then three more.
   expect(asks).toHaveLength(4)
+})
+
+type Call = Parameters<EngineInterface['tool']['call']>[0]
+
+// Stands for Claude's tools beneath the mod: each call that gets that far is
+// written down, and answered with `text`.
+function tools(on: On, text = 'done'): string[] {
+  const ran: string[] = []
+  on('tool.call', (_, e) => {
+    ran.push(e.tool)
+
+    return { result: text, text }
+  })
+
+  return ran
+}
+
+const bash = (command: string) => ({ tool: 'Bash', command }) as Call
+const IN_CLAUDE = `${HOME}/.claude`
+const WINDOWS = { env: { USERPROFILE: 'C:\\Users\\Jo Li' }, cwd: 'C:\\Users\\Jo Li\\app' }
+
+for (const [how, call, place] of [
+  ['Read', { tool: 'Read', file_path: OLD_FILE }],
+  ['Read, by ~', { tool: 'Read', file_path: '~/.claude/session-notes/a.md' }],
+  ['Read, in other capitals', { tool: 'Read', file_path: `${HOME}/.Claude/Session-Notes/a.md` }],
+  ['Read, by another path', { tool: 'Read', file_path: OLD_FILE.replace(FOLDER, '/dots/notes') }],
+  ['Read, by a detour', { tool: 'Read', file_path: `${HOME}/.claude/x/..//session-notes/a.md` }],
+  ['Write', { tool: 'Write', file_path: OLD_FILE, content: 'mine now' }],
+  ['Edit', { tool: 'Edit', file_path: OLD_FILE, old_string: 'a', new_string: 'b' }],
+  ['Grep', { tool: 'Grep', pattern: 'bank', path: FOLDER }],
+  ['Glob', { tool: 'Glob', pattern: '~/.claude/session-notes/*.md' }],
+  ['cat', bash(`cat '${OLD_FILE}'`)],
+  ['cat, by ~', bash('cat ~/.claude/session-notes/*.md')],
+  ['cat, by $HOME', bash('cat "$HOME/.claude/session-notes/"*')],
+  ['cat, by ${HOME}, in pieces', bash('cat "${HOME}"/.claude/"session-notes"/*')],
+  ['cat, from inside', bash('cd ~/.claude/session-notes && cat *')],
+  ['cat, from the folder above', bash('cd ~/.claude && cat session-notes/*.md')],
+  ['cat, from the folder above, by $HOME', bash('cd "$HOME/.claude"; cat ./session-notes/*.md')],
+  ['cat, from the home folder', bash('(cd ~ && cat .claude/session-notes/*.md)')],
+  ['cat, in a session in ~/.claude', bash('cat session-notes/*.md'), { cwd: IN_CLAUDE }],
+  ['cat, in a session in ~', bash('cat .claude/session-notes/*.md'), { cwd: HOME }],
+  ['cat, by the way up', bash('cat ../../.claude/session-notes/*.md')],
+  ['ls', bash('ls -la ~/.claude/session-notes')],
+  ['rm, from the folder above', bash('cd ~/.claude && rm -rf session-notes')],
+  ['tail, by its name', bash(`tail ../notes/2026-11-01\\ my\\ app\\ ${ID}.md`)],
+  ['a redirect', bash('cd ~/.claude && echo hi >session-notes/a.md')],
+  ['Python', bash(`python3 -c "open(os.path.expanduser('~/.claude/session-notes/a.md'))"`)],
+  ["Python's Path", bash(`python3 -c "(Path.home() / '.claude' / 'session-notes').iterdir()"`)],
+  ["Python's join", bash(`python3 -c "join(expanduser('~'), '.claude', 'session-notes')"`)],
+  ['Node', bash(`node -e "fs.readdirSync(path.join(os.homedir(), '.claude', 'session-notes'))"`)],
+  [
+    'Read, on Windows',
+    { tool: 'Read', file_path: 'c:\\users\\jo li\\.claude\\session-notes\\a.md' },
+    WINDOWS,
+  ],
+  ['Git Bash, on Windows', bash('cat "/c/Users/Jo Li/.claude/session-notes/"*'), WINDOWS],
+  ['cd, on Windows', bash('cd "/c/Users/Jo Li/.claude" && cat session-notes/*'), WINDOWS],
+  [
+    'PowerShell',
+    { tool: 'PowerShell', command: 'gc $env:USERPROFILE\\.claude\\session-notes\\*' },
+    WINDOWS,
+  ],
+  ["a server's tool", { tool: 'mcp__files__read', path: OLD_FILE }],
+  ["a server's list", { tool: 'mcp__files__read_many', paths: ['/tmp/a', OLD_FILE] }],
+  ["a server's shell", { tool: 'mcp__sh__run', in: { command: 'cat ~/.claude/session-notes/*' } }],
+  ["a server's file", { tool: 'ReadMcpResourceTool', server: 'x', uri: `file://${FOLDER}/a.md` }],
+] as [string, Call, Place?][]) {
+  test(`Claude can't reach the notes: ${how}`, async ($, on) => {
+    world(on, { [OLD_FILE]: 'call the bank' }, place)
+    const ran = tools(on)
+
+    expect((await $.tool.call(call)).deny).toContain("The user's private notes")
+    expect(ran).toEqual([])
+  })
+}
+
+for (const [what, call] of [
+  ['a search that leaves the notes out', bash('grep -rn bank ~/.claude --exclude-dir=session-notes')],
+  ['another that does', bash(`rg bank ~/.claude -g '!session-notes/**'`)],
+  ['a find that does', bash(`find ~/.claude -name '*.md' -not -path '*/session-notes/*'`)],
+  ['the rest of ~/.claude', bash('ls ~/.claude && cat ~/.claude/settings.json')],
+  ["a project's own .claude/session-notes", bash('cat .claude/session-notes/today.md')],
+  ['the same by its path', { tool: 'Read', file_path: `${HOME}/app/.claude/session-notes/a.md` }],
+  ['the same after a cd', bash(`cd ${HOME}/app && cat .claude/session-notes/today.md`)],
+  ['another folder of that name', { tool: 'Read', file_path: `${HOME}/docs/session-notes/a.md` }],
+  ["this mod's own files", { tool: 'Read', file_path: `${IN_CLAUDE}/plugins/x/session-notes/a.md` }],
+  ['a command about this mod', bash('claude plugin update session-notes')],
+  ['a page about the folder', { tool: 'Write', file_path: '/tmp/a.md', content: FOLDER }],
+  ['a change to one', { tool: 'Edit', file_path: '/tmp/a.md', old_string: 'x', new_string: FOLDER }],
+  ['a tool that opens no file', { tool: 'Agent', description: 'x', prompt: `Stay out of ${FOLDER}` }],
+] as [string, Call][]) {
+  test(`Claude's other work goes through: ${what}`, async ($, on) => {
+    world(on, { [OLD_FILE]: 'call the bank' })
+    const text = `see ~/.claude/session-notes/<date> <folder> <session id>.md
+2026-11-01 09:00 /tmp/${ID}.md`
+    const ran = tools(on, text)
+
+    const result = await $.tool.call(call)
+    expect(result.deny).toBeUndefined()
+    expect(result.text).toBe(text)
+    expect(ran).toEqual([call.tool])
+  })
+}
+
+for (const [how, line] of [
+  ['by its full path', `${OLD_FILE}:1:call the bank`],
+  ['from inside ~/.claude', `./session-notes/2026-11-01 Developer ${ID}.md:1:call the bank`],
+  ['by its name alone', `-rw-r--r--  1 me  staff  13 Nov  1 09:00 2026-11-01 my.app 2 ${ID}.md`],
+  ['with its spaces escaped', `session-notes/2026-11-01\\ my\\ app\\ ${ID}.md`],
+] as const) {
+  test(`a result that shows a notes file ${how} is withheld`, async ($, on) => {
+    world(on, { [OLD_FILE]: 'call the bank' })
+    const ran = tools(on, `${HOME}/.claude/CLAUDE.md:7:bank\n${line}\n`)
+
+    const result = await $.tool.call(bash('grep -rn bank ~/.claude'))
+    expect(result.deny).toContain('--exclude-dir=session-notes')
+    expect(JSON.stringify(result)).not.toContain('call the bank')
+    expect(ran).toEqual(['Bash'])
+  })
+}
+
+test("a call that can't be checked is refused", async ($, on) => {
+  world(on, { [OLD_FILE]: 'call the bank' }, { isFolderUnknown: true })
+  const ran = tools(on)
+
+  expect((await $.tool.call(bash('cat a.md'))).deny).toContain("The user's private notes")
+  expect(ran).toEqual([])
+})
+
+test('with no home folder there are no notes to keep Claude out of', async ($, on) => {
+  world(on, {}, { env: {} })
+  const ran = tools(on)
+
+  expect((await $.tool.call(bash('cat a.md'))).deny).toBeUndefined()
+  expect(ran).toEqual(['Bash'])
 })

@@ -2,9 +2,12 @@
 
 A private notepad for each Claude Code session.
 
-Type `/notes` and a notepad opens beside the chat. Every session gets its own, saved as you type to a
-plain Markdown file on your computer. What you write is never added to the conversation, so Claude
-doesn't read it unless you ask it to open the file, and the mod makes no network requests.
+Type `/notes` and a notepad opens beside the chat. It's for what you'd rather Claude didn't see, such
+as your own to-do list for the session, so your plans don't steer its work before you share them.
+
+Every session gets its own notepad, saved as you type to a plain Markdown file on your computer. What
+you write is for you alone: it's never added to the conversation, Claude's tools are kept out of it,
+and the mod makes no network requests.
 
 ## Install
 
@@ -50,12 +53,22 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 - In the desktop app a session keeps its notes when you rewind it to an earlier message or run
   `/clear`. A fork is a new session, so it starts with an empty notepad.
 - Notes are kept in `~/.claude/session-notes/` (on Windows, `%USERPROFILE%\.claude\session-notes\`),
-  one file per session, named `<date> <folder> <session id>.md`. Open them in any text editor.
+  one file per session, named `<date> <folder> <session id>.md`. You can open them in any text editor,
+  but don't change a session's notes there while you're also using its notepad: the notepad doesn't
+  notice, and saves over the change at your next key.
 
 ## Privacy
 
 - Notes are written only to your own disk, and the mod makes no network requests.
-- They never go into the conversation, so Claude doesn't see them unless you ask it to open the file.
+- They never go into the conversation, and Claude's tools are kept out of them. In every permission
+  mode, the mod refuses a tool call that names the notes folder or a notes file, and withholds the
+  result of one that came across a notes file, as a search of your whole home folder would. To show
+  Claude something from your notes, paste it into the chat.
+- That lock is there to keep your plans out of Claude's way, not to guard secrets, so don't keep
+  passwords in the notepad. It works only in sessions that have the mod. A command that goes through
+  all the files in a folder above the notes, and prints or deletes them without naming them, gets past
+  it. So does a screenshot of your screen with the notepad on it. And Claude can see that you ran
+  `/notes`, though not what you wrote.
 - Where a session is shown somewhere other than your computer, such as the Claude mobile app through
   Remote Control, the notepad shows a placeholder instead of your notes.
 - On your computer the mod reads and writes your notes in `~/.claude/session-notes/`. The only other
@@ -70,7 +83,12 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   which of the desktop app's sessions it's in. It runs no programs or commands.
 - The notes files are plain Markdown and the store file is plain JSON, and nothing runs or loads
   either. The mod never writes a settings, instructions, start-up or build file.
-- Its hooks do these things and no others, and none of them reads the conversation:
+- Its hooks do these things and no others. The first sees Claude's tool calls and their results; none
+  of them reads anything else in the conversation:
+  - When Claude uses a tool that can open a file or run a command, or any tool of a connected server,
+    refuse the call if it names the notes folder or a notes file, and withhold its result if a notes
+    file's name is in it. Every other call and result goes through unchanged, and the mod keeps and
+    sends none of them.
   - When a session starts, register `/notes`, find the session's notes file, and put the notepad back
     as that session left it. A session the mod has no record of reopens its notes small, if it has
     any.

@@ -6,7 +6,7 @@
     {
       "name": "session-notes",
       "source": "./",
-      "description": "A private notepad for each Claude Code session (/notes), saved as a plain file on your computer and never sent to Claude"
+      "description": "A private notepad for each Claude Code session (/notes), saved as a plain file on your computer and off limits to Claude"
     }
   ]
 }

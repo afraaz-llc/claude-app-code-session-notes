@@ -6,8 +6,8 @@ import type { EngineInterface, Register } from 'claude-code'
 // you type is saved as you type, to a plain Markdown file on this computer,
 // one per session:
 //   ~/.claude/session-notes/<date> <folder> <session id>.md
-// The text is never added to the conversation, so Claude doesn't see it
-// unless you ask it to open that file, and nothing here uses the network.
+// The text is never added to the conversation, and nothing here uses the network.
+// The mod keeps Claude's tools out of that folder, too.
 //
 // A session keeps its notes when you rewind it in the desktop app or clear it
 // with /clear, though Claude Code gives it a new id both times: the mod goes by
@@ -395,6 +395,72 @@ async function showInfo($: EngineInterface, isShown: boolean): Promise<void> {
   }
 }
 
+// The notes are for the person alone, so Claude's tools are kept out of them. A
+// call that names the notes folder or a notes file is refused, and the result of
+// one that came across a notes file, as a search of the whole home folder would,
+// is withheld. That goes for the tools that can open a file or run a command, and
+// for every connected server's. A command that prints all the files it finds, or
+// deletes them, without naming them still gets through.
+const FILE_TOOLS =
+  /^(?:Artifact|ArtifactData|Bash|DesignSync|Edit|Glob|Grep|LSP|Monitor|NotebookEdit|PowerShell|Projects|Read|ReadMcpResourceDirTool|ReadMcpResourceTool|SendFile|SendUserFile|Write)$|^mcp__/
+
+// A notes file's name as labelOf makes it, its spaces perhaps escaped.
+const NOTES_FILE =
+  /\d{4}-\d\d-\d\d[\w .\\%-]{1,130}?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.md/i
+
+// What Claude reads in place of the result.
+const OFF_LIMITS =
+  "The user's private notes are in ~/.claude/session-notes, and Claude's tools are kept out of that folder. Don't look for another way in. If something in the notes is needed, ask the user to paste it. To search around them, use --exclude-dir=session-notes or -not -path '*/session-notes/*'."
+
+// What a call says it does, or writes, isn't a path it opens: a page Claude
+// writes may well mention the folder.
+const NOT_PATHS = ['description', 'content', 'old_string', 'new_string', 'new_source']
+
+function wordsIn(value: unknown): string[] {
+  if (typeof value === 'string') {
+    return [value]
+  }
+
+  return typeof value === 'object' && value !== null
+    ? Object.entries(value).flatMap(([key, each]) => (NOT_PATHS.includes(key) ? [] : wordsIn(each)))
+    : []
+}
+
+// One spelling for all: no quotes, small letters, forward slashes, and a Windows
+// drive the way Git Bash has it (/c/Users).
+function oneSpelling(text: string): string {
+  return text
+    .replace(/["'`()]/g, '')
+    .replace(/\\/g, '/')
+    .toLowerCase()
+    .replace(/\b([a-z]):(?=\/)/g, '/$1')
+}
+
+// Whether a call names a notes file or their folder: in full, from a folder above
+// it that the session is in or the call names, or put together as a program does.
+async function namesNotes($: EngineInterface, call: unknown): Promise<boolean> {
+  const folder = oneSpelling(await folderOf($).catch(() => ''))
+  if (folder === '') {
+    return false
+  }
+  const claude = folder.slice(0, folder.lastIndexOf('/'))
+  const home = claude.slice(0, claude.lastIndexOf('/'))
+  const words = wordsIn(call).join('\n')
+  const said = oneSpelling(`${await $.session.cwd()}\n${words}`)
+    .replace(/~(?=[/\s;&|]|$)|\$\{?home\}?/g, () => home)
+    .replace(/\/(?:[\w.-]*\w\/\.\.\/|\.?\/)+/g, '/')
+  const names = (path: string) =>
+    said.split(path).some((rest, n) => n > 0 && /^\/?(?:[\s;&|]|$)/.test(rest))
+
+  return (
+    NOTES_FILE.test(words) ||
+    said.includes(folder) ||
+    (names(claude) && /(?:^|[\s;&|<>])(?:\.\/)?session-notes(?![\w-])/.test(said)) ||
+    (names(home) && /(?:^|[\s;&|<>])(?:\.\/)?\.claude\/session-notes(?![\w-])/.test(said)) ||
+    /(?:~|home(?:dir)?|userprofile|\.\.)\W{1,9}\.claude\W{1,9}session-notes/.test(said)
+  )
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -436,6 +502,18 @@ export const register: Register = on => {
 
     return {}
   })
+
+  // Refused before Claude Code asks the person about the call or runs it. A call
+  // that can't be checked is refused too; one that has run fails only at a Stop,
+  // which goes on as it was.
+  on('tool.call', { tool: FILE_TOOLS }, async ($, e, next) => {
+    if (await namesNotes($, e)) {
+      return { deny: OFF_LIMITS }
+    }
+    const ran = await next(e)
+
+    return NOTES_FILE.test(ran.text ?? '') ? { deny: OFF_LIMITS } : ran
+  }).catch(($, e, next) => (next.called ? next(e) : { deny: OFF_LIMITS }))
 
   // Closing the notepad by hand keeps it closed when the session starts
   // again. The mod's own close, on the way to full size, doesn't count, and
@@ -607,10 +685,10 @@ export const register: Register = on => {
               can't change that.
             </Text>
             <Text>
-              Your notes stay on this computer. They're saved as you type to the
-              file below and never sent to Claude or anywhere online, so Claude
-              only sees them if you ask it to open the file. On a phone, through
-              Remote Control, the notepad shows a note in their place.
+              Your notes are for you alone. They're saved as you type to the file
+              below, on this computer, and never sent to Claude or anywhere
+              online, and Claude's tools are kept out of that file. On a phone,
+              through Remote Control, the notepad shows a note in their place.
             </Text>
             <Text dimColor>{path}</Text>
             <Text dimColor>Made by Afraaz LLC · MIT license</Text>
