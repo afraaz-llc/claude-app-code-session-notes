@@ -67,6 +67,9 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   Once its extension draws `rows`, `isCut` can go. A new box there starts without the cursor: the
   extension ignores `$.ui.focus` (both read in the extension's 2.1.301).
 - Desktop app 19.56994 ignores `placement: 'widget'`, so a minimized notepad comes back full size.
+- The keys in the app's box are the app's to decide. In desktop app 20.3155.1 Option+Enter and
+  Shift+Enter both make a new line there, and Enter alone always submits, whatever the mod draws
+  (read in its code, and tried with real keys). In a terminal both do too.
 - The lock on the notes (`namesNotes` and the `tool.call` hook) is the mod's own because nothing built
   in does the job, measured on 2.1.358: Claude Code ignores permission rules that a mod adds in a
   `settings.read` hook or ships in its own settings, and a deny rule in the person's settings still
@@ -88,6 +91,8 @@ with `/plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
   `~/Library/Application Support/Claude/claude-code/<version>/<id>/claude.app/Contents/MacOS/claude`.
 - Type-check with `tsc` and the tsconfig in the types file's header, kept outside this folder, its
   `include` naming the types file, `hooks` and `tests`.
+- Try the mod in a real session with `--plugin-dir` on a copy of this folder, never on the folder
+  itself: Claude Code writes a `tsconfig.json` and its types into the one it's given.
 - `plugin validate` refuses `$` passed to a helper unless the helper is a top-level function of the
   file, so module state and helpers live at the top level, not inside `register`.
 - The test kit can't stand in for the mod's own `$.ui.focus` call: no test stub hears it (checked on

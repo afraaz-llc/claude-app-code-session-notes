@@ -33,9 +33,10 @@ claude plugin install session-notes --marketplace afraaz-llc/claude-app-code-ses
 
 - `/notes` opens the notepad with the cursor in it, and running it again puts the cursor back
   there. It opens while Claude is in the middle of a reply, too.
-- Type, edit, copy and paste in it as in any text box. Shift+Enter starts a new line; Enter on
-  its own only saves, because the app sends a text box's contents when you press Enter.
-- In the desktop app, a row under the notepad shows the Shift+Enter hint, a link to this
+- Type, edit, copy and paste in it as in any text box. Option+Enter (Alt+Enter on Windows and Linux)
+  starts a new line, and so does Shift+Enter. Enter on its own only saves, because the app sends a
+  text box's contents when you press Enter.
+- In the desktop app, a row under the notepad shows the key for a new line, a link to this
   repository on GitHub, and an ⓘ that explains how the notepad works and shows the file your notes
   are saved to.
 - Every change is saved the moment you make it, so there's no save button.

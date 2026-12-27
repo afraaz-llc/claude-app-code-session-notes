@@ -225,11 +225,27 @@ test('the notes fill the pane, so only they scroll', async ($, on) => {
   expect(terminal.rows).toBe(30)
 })
 
-test('under the notes the app shows the Shift+Enter hint, GitHub and an ⓘ', async ($, on) => {
+for (const [where, home, key] of [
+  ['a Mac', { HOME }, 'Option+Enter'],
+  ['Windows', { USERPROFILE: 'C:\\Users\\test' }, 'Alt+Enter'],
+  ['Linux', { HOME: '/home/test' }, 'Alt+Enter'],
+] as const) {
+  test(`on ${where} the key for a new line is ${key}`, async ($, on) => {
+    world(on, {}, { env: home })
+
+    const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(JSON.stringify(await pane.drawn())).toContain(`"${key} to create a new line"`)
+    await $.ui.press({ plugin: 'session-notes', key: 'info' })
+    expect(JSON.stringify(await pane.drawn())).toContain(`"${key} creates a new line, and so does`)
+    await pane.unmount()
+  })
+}
+
+test('under the notes the app shows the key for a new line, GitHub and an ⓘ', async ($, on) => {
   world(on, { [OLD_FILE]: 'call the bank' })
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(JSON.stringify(await pane.drawn())).toContain('Shift+Enter to create a new line')
+  expect(JSON.stringify(await pane.drawn())).toContain('Option+Enter to create a new line')
   expect((await pane.find({ type: 'Link' }))?.props).toEqual({
     href: 'https://github.com/afraaz-llc/claude-app-code-session-notes',
     label: 'GitHub',
@@ -238,7 +254,7 @@ test('under the notes the app shows the Shift+Enter hint, GitHub and an ⓘ', as
   // The ⓘ swaps the notes for a note about them.
   await $.ui.press({ plugin: 'session-notes', key: 'info' })
   const info = JSON.stringify(await pane.drawn())
-  expect(info).toContain('Shift+Enter creates a new line')
+  expect(info).toContain('Option+Enter creates a new line')
   expect(info).toContain('never sent to Claude')
   expect(info).toContain(OLD_FILE)
   expect(await pane.find({ type: 'Input', key: 'notes' })).toBeUndefined()

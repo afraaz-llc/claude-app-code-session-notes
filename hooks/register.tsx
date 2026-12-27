@@ -602,12 +602,16 @@ export const register: Register = on => {
     const isDesktop = e.surface === 'desktop'
     const bodyRows = e.props.scroll.bodyRows
 
-    // In the app a row along the bottom holds the Shift+Enter hint, a link to
+    // The app's box takes Option+Enter as a new line, and off a Mac that key is
+    // called Alt. A Mac keeps its home folders in /Users.
+    const newLineKey = path?.startsWith('/Users/') ? 'Option+Enter' : 'Alt+Enter'
+
+    // In the app a row along the bottom holds the key for a new line, a link to
     // the repository and an ⓘ that swaps the notes for a note about them.
     const footer = isDesktop && (
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
         <Text dimColor wrap="truncate-end">
-          Shift+Enter to create a new line
+          {`${newLineKey} to create a new line`}
         </Text>
         <Box flexDirection="row" alignItems="center" gap="sm">
           <Link href={REPO} label="GitHub" />
@@ -680,9 +684,7 @@ export const register: Register = on => {
               it stays open until you close it.
             </Text>
             <Text>
-              Shift+Enter creates a new line. Enter on its own only saves: the
-              app sends a text box's contents when you press Enter, and a plugin
-              can't change that.
+              {`${newLineKey} creates a new line, and so does Shift+Enter. Enter on its own only saves: the app sends a text box's contents when you press Enter, and a plugin can't change that.`}
             </Text>
             <Text>
               Your notes are for you alone. They're saved as you type to the file
